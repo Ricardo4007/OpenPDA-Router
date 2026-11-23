@@ -130,3 +130,10 @@ This project has no build-time dependency on OpenPDA.  The optional consumer is
 `../OpenPDA-Router/build/openpda-route.exe` (override with
 `OPENPDA_ROUTER_PROJECT`).  The Python router and its integration benchmarks
 remain in OpenPDA.
+
+## License
+
+MIT -- see `LICENSE`.  Everything tracked here is original work: sources,
+tests, benchmark harness and documentation.  The benchmark boards and the
+frozen PGO profile are local inputs and are not distributed with the
+repository.
