@@ -5,6 +5,15 @@
 > by the current binary, but the linking/toolchain notes below describe the
 > historical MinGW setup.  `field_kernels.cu`, the cubin and
 > `kCubinSourceHash` are unchanged.
+>
+> **2026-11-23.**  The cubin is rebuilt by `build/build_cubin.ps1`, which
+> discovers nvcc/MSVC/SDK and takes `-CudaArch` (default `sm_89`);
+> `build/sync_cubin.py --arch <sm_XX>` also writes the arch into
+> `kCubinCcMajor`/`kCubinCcMinor` and regenerates the include.  Only `sm_89`
+> has ever been executed here: on any other compute capability the router
+> ignores the blob and falls back to NVRTC, so the "no CUDA DLLs needed"
+> property holds only for the embedded architecture.  Section 1 is still the
+> reference for what the script does under the hood.
 
 Status: **works**. A cubin compiled ahead of time by `nvcc` can be embedded as a
 byte array in the single static `openpda-route.exe`, loaded with

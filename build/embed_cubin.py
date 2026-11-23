@@ -1,7 +1,8 @@
 """Re-embed cuda_probe/field_kernels.cubin into src/field_cubin.inc.
 
-Used after build_cubin.bat, which is the only working nvcc invocation on this
-machine (sync_cubin.py calls nvcc without the MSVC environment and fails).
+Used after build/build_cubin.bat, which is the only working nvcc invocation on
+this machine.  `build/sync_cubin.py` does this and the cubin rebuild in one
+step; this script is the manual escape hatch.
 """
 
 from __future__ import annotations

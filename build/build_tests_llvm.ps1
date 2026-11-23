@@ -5,6 +5,10 @@
 #   pwsh -File build/build_tests_llvm.ps1 -Only field_gpu
 #   pwsh -File build/build_tests_llvm.ps1 -NoRun
 #
+#   -Cpu avx2|avx512|baseline|avx|native   and the -ClangRoot / -MsvcRoot /
+#   -SdkRoot / -SdkVersion / -BuiltinsLib overrides are the same as in
+#   build_llvm.ps1; see build/toolchain.ps1 and README.md.
+#
 # Clang is the only supported compiler.  There is no GCC/CMake test build any
 # more; the retired 2026-11 GCC notes are historical only.
 #
@@ -15,26 +19,37 @@ param(
   [string]$OutDir = "build/clang-tests",
   [switch]$SkipLto,
   [string]$Only = "",
-  [switch]$NoRun
+  [switch]$NoRun,
+  [string]$Cpu = "",
+  [string]$ClangRoot = "",
+  [string]$MsvcRoot = "",
+  [string]$SdkRoot = "",
+  [string]$SdkVersion = "",
+  [string]$BuiltinsLib = "",
+  [string[]]$ExtraCflags = @()
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "toolchain.ps1")
+
 $root = Split-Path -Parent $PSScriptRoot
-$clang = "D:\ProgramFiles\LLVM\bin\clang-cl.exe"
-$msvc = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC\14.51.36231"
-$sdk = "C:\Program Files (x86)\Windows Kits\10"
-$sdkVer = "10.0.26100.0"
-$env:INCLUDE = "$msvc\include;$sdk\Include\$sdkVer\ucrt;$sdk\Include\$sdkVer\um;$sdk\Include\$sdkVer\shared"
-$env:LIB = "$msvc\lib\x64;$sdk\Lib\$sdkVer\ucrt\x64;$sdk\Lib\$sdkVer\um\x64"
-$builtins = "D:\ProgramFiles\LLVM\lib\clang\23\lib\windows\clang_rt.builtins-x86_64.lib"
+$tc = Get-OpenPdaToolchain -ClangRoot $ClangRoot -MsvcRoot $MsvcRoot -SdkRoot $SdkRoot `
+  -SdkVersion $SdkVersion -BuiltinsLib $BuiltinsLib -Cpu $Cpu
+Set-MsvcEnvironment $tc
+Write-Host ("toolchain: {0} | msvc {1} | sdk {2} | cpu {3}" -f $tc.Clang, $tc.Msvc, $tc.SdkVer, $tc.Cpu)
+
+$clang = $tc.Clang
+$builtins = @()
+if ($tc.Builtins) { $builtins = @($tc.Builtins) }
 
 $objDir = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
 $flags = @(
-  "/std:c++latest", "/O2", "/MT", "/EHsc", "/arch:AVX2",
+  "/std:c++latest", "/O2", "/MT", "/EHsc"
+) + @($tc.CpuFlags) + @(
   "/I" + (Join-Path $root "include")
-)
+) + @($ExtraCflags)
 if (-not $SkipLto) { $flags += "-flto" }
 
 $core = @("geom", "raster", "field_cpu", "field_gpu", "planner", "select",
@@ -66,7 +81,7 @@ foreach ($t in $tests) {
   $exe = Join-Path $objDir "test_$t.exe"
   Write-Host "cc $t"
   Invoke-Clang ($flags + @("/c", $src)) $obj
-  & $clang @flags @coreObjs $obj $builtins -fuse-ld=lld /Fe:$exe
+  & $clang @flags @coreObjs $obj @builtins -fuse-ld=lld /Fe:$exe
   if ($LASTEXITCODE -ne 0) { throw "link failed: test_$t" }
   if (-not $NoRun) {
     Write-Host "run test_$t"

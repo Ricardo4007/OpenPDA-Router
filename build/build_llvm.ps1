@@ -1,25 +1,43 @@
 # Build openpda-route with Clang/LLVM for the MSVC target.
 #
 #   pwsh -File build/build_llvm.ps1 [-Out build/openpda-route-llvm.exe] [-SkipPgo]
+#                                   [-Cpu avx2|avx512|baseline|avx|native]
+#                                   [-ClangRoot <llvm>] [-MsvcRoot <msvc>]
+#                                   [-SdkRoot <sdk>] [-SdkVersion <ver>]
+#                                   [-ExtraCflags <flag>,...]
 #
 # Uses the Visual Studio BuildTools C++ headers/libs and the Windows SDK, then
 # clang-cl + lld-link.  Stage 1 is instrumented, stage 2 is profile-use with LTO.
+#
+# Toolchain discovery and every override live in build/toolchain.ps1; the
+# reference defaults (Clang 23.1.5, MSVC 14.51, SDK 10.0.26100.0, /arch:AVX2)
+# reproduce the pinned delivery, other machines can be targeted with the
+# parameters above or the OPENPDA_* environment variables.  See README.md.
 param(
   [string]$Out = "build/openpda-route-llvm.exe",
   [string]$ObjDir = "build_llvm",
   [string]$Profile = "",
-  [switch]$SkipPgo
+  [switch]$SkipPgo,
+  [string]$Cpu = "",
+  [string]$ClangRoot = "",
+  [string]$MsvcRoot = "",
+  [string]$SdkRoot = "",
+  [string]$SdkVersion = "",
+  [string]$BuiltinsLib = "",
+  [string[]]$ExtraCflags = @()
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "toolchain.ps1")
+
 $root = Split-Path -Parent $PSScriptRoot
-$clang = "D:\ProgramFiles\LLVM\bin\clang-cl.exe"
-$profdata = "D:\ProgramFiles\LLVM\bin\llvm-profdata.exe"
-$msvc = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC\14.51.36231"
-$sdk = "C:\Program Files (x86)\Windows Kits\10"
-$sdkVer = "10.0.26100.0"
-$env:INCLUDE = "$msvc\include;$sdk\Include\$sdkVer\ucrt;$sdk\Include\$sdkVer\um;$sdk\Include\$sdkVer\shared"
-$env:LIB = "$msvc\lib\x64;$sdk\Lib\$sdkVer\ucrt\x64;$sdk\Lib\$sdkVer\um\x64"
+$tc = Get-OpenPdaToolchain -ClangRoot $ClangRoot -MsvcRoot $MsvcRoot -SdkRoot $SdkRoot `
+  -SdkVersion $SdkVersion -BuiltinsLib $BuiltinsLib -Cpu $Cpu
+Set-MsvcEnvironment $tc
+Write-Host ("toolchain: {0} | msvc {1} | sdk {2} | cpu {3}" -f $tc.Clang, $tc.Msvc, $tc.SdkVer, $tc.Cpu)
+
+$clang = $tc.Clang
+$profdata = $tc.Profdata
 $obj = Join-Path $root $ObjDir
 $prof = Join-Path $obj "prof"
 $tmp = Join-Path $env:TEMP ("llvm-train-" + (Split-Path -Leaf $obj))
@@ -33,9 +51,11 @@ $defs = @(
   "router", "kicad", "zone", "region", "main"
 )
 $flags = @(
-  "/std:c++latest", "/O2", "/MT", "/EHsc", "/arch:AVX2", "-flto",
+  "/std:c++latest", "/O2", "/MT", "/EHsc"
+) + @($tc.CpuFlags) + @(
+  "-flto",
   "/I" + (Join-Path $root "include")
-)
+) + @($ExtraCflags)
 # `-flto` is the clang driver option; `/GL` is accepted by clang-cl but ignored
 # (measured: "argument unused"), so it would silently produce a non-LTO link.
 $genFlags = @("-fprofile-generate")
@@ -47,8 +67,11 @@ function Compile-All($extra, $outFile) {
     if ($LASTEXITCODE -ne 0) { throw "compile failed: $f" }
   }
   $objs = $defs | ForEach-Object { Join-Path $obj "$_.obj" }
-  $builtins = "D:\ProgramFiles\LLVM\lib\clang\23\lib\windows\clang_rt.builtins-x86_64.lib"
-  & $clang @flags @extra @objs $builtins -fuse-ld=lld /Brepro /Fe:$outFile
+  # The explicit builtins archive is the reference setup; if it was not found,
+  # let clang-cl resolve its own runtime instead of passing an empty argument.
+  $runtime = @()
+  if ($tc.Builtins) { $runtime = @($tc.Builtins) }
+  & $clang @flags @extra @objs @runtime -fuse-ld=lld /Brepro /Fe:$outFile
   if ($LASTEXITCODE -ne 0) { throw "link failed" }
 }
 
@@ -69,6 +92,10 @@ if ($SkipPgo) {
   Compile-All @() (Join-Path $root $Out)
   Write-Host "LLVM binary: $Out"
   exit 0
+}
+
+if (-not (Test-Path -LiteralPath $profdata)) {
+  throw "llvm-profdata.exe not found at '$profdata'; a PGO training build needs it (use -SkipPgo or fix -ClangRoot)."
 }
 
 Write-Host "== stage 1: instrumented build =="
@@ -122,4 +149,3 @@ if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed" }
 Write-Host "== stage 3: profile-use + LTO build =="
 Compile-All $useFlags (Join-Path $root $Out)
 Write-Host "LLVM PGO+LTO binary: $Out"
-
