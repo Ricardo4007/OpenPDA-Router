@@ -1,4 +1,4 @@
-# Build outputs (scripts and the frozen delivery profile stay trackable)
+# Build outputs (scripts stay trackable)
 # The whitelist is by extension, not by file name: a new helper script in
 # build/ must not disappear silently because nobody added a `!` line for it.
 /build/*
@@ -6,8 +6,17 @@
 !/build/*.py
 !/build/*.bat
 /build_*/
+
+# PGO profiles are local inputs, never published: a profile is tied to the
+# machine, compiler and training run that produced it.
 /profiles/*
-!/profiles/*.profdata
+
+# Test inputs are local-only.  The pinned STM32/Hades boards, the vendored
+# Hades design and every other fixture stay out of the repository; a test can
+# run against whatever board is available locally.  Only test sources and the
+# harness are tracked.
+/tests/hades/
+/tests/**/*.kicad_pcb
 
 # Object files, binaries and LLVM instrumentation
 **/*.obj
@@ -31,7 +40,7 @@ __pycache__/
 /tmp/
 *.log
 
-# KiCad autosaves / backups / caches in the pinned fixtures
+# KiCad autosaves / backups / caches in local fixture copies
 # (opening a fixture also creates <board>.kicad_pro and a *.lck lock file)
 *.kicad_prl
 *.kicad_pro

@@ -3,7 +3,9 @@
 Updated: 2026-11-20 (cleanup: scratch binaries, object dirs and retired GCC
 tooling removed; the delivery was retrained on the cleaned source and the
 manifest below is current).  `build/` is gitignored; this file is the
-durable record of which binary is the delivery and what produced it.
+durable record of which binary is the delivery and what produced it.  The
+delivery binary, the frozen profile and the benchmark boards are local inputs
+and are not tracked by git, so the hashes below describe the owner's copy.
 
 ## Current delivery
 

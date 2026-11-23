@@ -1,5 +1,9 @@
 # STM32 benchmark fixture
 
+> **Not tracked.**  The boards below are local inputs and are gitignored; only
+> this README is in the repository.  Copy them here to run the benchmark or the
+> board-dependent tests.
+
 Pinned benchmark input for the `cmiv-stm32f103c8` STM32F103C8T6 reference
 design.  Performance decisions may use this board and
 `tests/hades/HadesMicro/HadesMicro.kicad_pcb` only; s17, bare 4-layer and

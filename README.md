@@ -8,14 +8,17 @@ C++ autorouter split out of the OpenPDA project.  It reads and writes KiCad
 
 - `src/`, `include/openpda/` -- router sources (raster, field search, router,
   KiCad reader/writer, planner, zones, regions).
-- `tests/` -- framework-free test executables (`test_*.cpp`) plus the pinned
-  STM32/Hades benchmark fixtures under `tests/stm32/` and `tests/hades/`.
+- `tests/` -- framework-free test executables (`test_*.cpp`).  The pinned
+  STM32/Hades benchmark boards are local inputs and are **not** tracked; place
+  copies under `tests/stm32/` and `tests/hades/` when you want to run the
+  board-dependent checks (see those directories' READMEs).
 - `bench/` -- measurement and board-preparation drivers; `perf_bench.py` is the
   two-board entry.
 - `build/` -- the durable build/tooling scripts plus local output.  The
   directory contents are gitignored except the scripts; delivery binaries are
   not published.
-- `profiles/` -- the frozen PGO profile for the current delivery.
+- `profiles/` -- the frozen PGO profile for the current delivery (local only,
+  not tracked: a profile is tied to the toolchain and the training run).
 - `cuda_probe/` -- offline kernel source and header-generation helper.  The
   generated cubin/PTX headers are gitignored and rebuilt by
   `build/build_cubin.bat`.
@@ -42,7 +45,9 @@ pwsh -File build/build_tests_llvm.ps1 -SkipLto
 
 A retrain produces a different profile and therefore a different binary layout;
 freeze the profile and record both SHA-256 values in `ARTIFACTS.md`.  Two builds
-from the same frozen profile are byte-identical (`/Brepro`).
+from the same frozen profile are byte-identical (`/Brepro`).  `profiles/` is
+gitignored: a clone can train and freeze its own profile, but the published
+binary hash is only reproducible with the same profile and toolchain.
 
 ## Build parameters
 
