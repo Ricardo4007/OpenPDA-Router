@@ -8,10 +8,10 @@ C++ autorouter split out of the OpenPDA project.  It reads and writes KiCad
 
 - `src/`, `include/openpda/` -- router sources (raster, field search, router,
   KiCad reader/writer, planner, zones, regions).
-- `tests/` -- framework-free test executables (`test_*.cpp`).  The pinned
-  STM32/Hades benchmark boards are local inputs and are **not** tracked; place
-  copies under `tests/stm32/` and `tests/hades/` when you want to run the
-  board-dependent checks (see those directories' READMEs).
+- `tests/` -- framework-free test executables (`test_*.cpp`); see
+  `tests/README.md`.  The pinned STM32/Hades benchmark boards are local inputs
+  and are **not** tracked; put copies under `tests/stm32/` and `tests/hades/`
+  to run the board-dependent checks.
 - `bench/` -- measurement and board-preparation drivers; `perf_bench.py` is the
   two-board entry.
 - `build/` -- the durable build/tooling scripts plus local output.  The
@@ -19,14 +19,28 @@ C++ autorouter split out of the OpenPDA project.  It reads and writes KiCad
   not published.
 - `profiles/` -- the frozen PGO profile for the current delivery (local only,
   not tracked: a profile is tied to the toolchain and the training run).
-- `cuda_probe/` -- offline kernel source and header-generation helper.  The
-  generated cubin/PTX headers are gitignored and rebuilt by
-  `build/build_cubin.bat`.
+- `cuda_probe/` -- the offline kernel source (`field_kernels.cu`) and the
+  legacy header generator.  Generated cubins/headers are gitignored; the blob
+  the router actually embeds is the tracked `src/field_cubin.inc`, rebuilt by
+  `build/build_cubin.ps1` + `build/sync_cubin.py` (see `cuda_probe/README.md`).
 - `experiments/` -- local comparison outputs (gitignored).
-- `.gitattributes` -- byte policy: every file that participates in a pinned
-  SHA-256 (router sources, the KiCad fixtures, the frozen profile) is `-text`,
-  so a clone cannot rewrite its line endings and the `ARTIFACTS.md`/`tests/*`
-  hashes stay reproducible.
+- `.gitattributes` -- byte policy: every hash-pinned file is `-text` (router
+  sources, plus the KiCad fixture/profile patterns for local copies), so its
+  bytes survive a clone on any platform.
+
+## Prerequisites
+
+The reference configuration; the parameters below retarget every install path.
+
+- Windows 10/11 x64 and PowerShell 7 (`pwsh`).
+- LLVM/Clang 23.1.5: `clang-cl`, `lld-link`, `llvm-profdata` and
+  `clang_rt.builtins-x86_64.lib`.
+- Visual Studio BuildTools with the C++ workload (MSVC 14.51 reference) and a
+  Windows 10/11 SDK (10.0.26100.0 reference).
+- Python 3 for the `bench/` scripts, `build/sync_cubin.py` and the PGO training
+  inside `build_llvm.ps1`.
+- Optional: KiCad 10 (`kicad-cli`) for DRC numbers; a CUDA toolkit plus an
+  NVIDIA GPU for `--gpu`; nvcc + MSVC only when rebuilding the embedded cubin.
 
 ## Build and test
 
@@ -48,6 +62,19 @@ freeze the profile and record both SHA-256 values in `ARTIFACTS.md`.  Two builds
 from the same frozen profile are byte-identical (`/Brepro`).  `profiles/` is
 gitignored: a clone can train and freeze its own profile, but the published
 binary hash is only reproducible with the same profile and toolchain.
+
+## Quick start
+
+```powershell
+pwsh -File build/build_llvm.ps1 -SkipPgo -Out build/openpda-route-dev.exe
+
+build\openpda-route-dev.exe --board in.kicad_pcb --output out.kicad_pcb `
+    --phase signals --report out.json
+```
+
+Exit status is `0` written, `1` fatal, `2` usage, `3` refused (the final exact
+check found router-created violations; the report is still written).  Every
+flag, the report JSON and the compatibility notes are in `CLI.md`.
 
 ## Build parameters
 
@@ -114,14 +141,34 @@ still work; only `--gpu` at runtime is affected.
 
 ## Quality and measurements
 
-- Exact changes must reproduce the four pinned board hashes and all counters;
-  see `PERF_BACKLOG.md` and `PERF_TUNING_LOG.md`.
+- Exact changes must reproduce the four pinned board hashes and all counters on
+  the local board copies; see `PERF_BACKLOG.md` and `PERF_TUNING_LOG.md`.
 - Performance decisions use only `tests/stm32/cmiv-stm32f103c8-bare.kicad_pcb`
-  and `tests/hades/HadesMicro/HadesMicro.kicad_pcb`.
-- Current state and numbers: `STATE.md`; delivery/profile hashes:
-  `ARTIFACTS.md`; CLI reference: `CLI.md`; known defects: `BUG_AUDIT.md`.
+  and `tests/hades/HadesMicro/HadesMicro.kicad_pcb` (both local-only).
 - GCC/CMake builds, the GCC PGO scripts and the C++26/GCC probes were retired;
   do not reintroduce them.
+
+## Documentation map
+
+| file | contents |
+|---|---|
+| `CLI.md` | every flag, exit codes and the report JSON |
+| `DESIGN.md` | architecture and data flow |
+| `RESEARCH_ALGORITHMS.md` | algorithm choices and their sources |
+| `STATE.md` | current state and measured numbers |
+| `ARTIFACTS.md` | delivery binary/profile provenance and hashes |
+| `BUG_AUDIT.md` | fixed and known-open defects |
+| `PERF_BACKLOG.md` | performance workstreams and acceptance rules |
+| `PERF_TUNING_LOG.md` | per-change A/B evidence and decisions |
+| `GOAL.md`, `PLAN_GLOBAL.md` | goals and the global plan |
+| `RESULTS.md`, `RESULTS_SESSION.md` | measurement sessions |
+| `CUDA_OFFLINE.md` | offline cubin mechanism and load-time measurements |
+| `AGENTS.md` | rules for coding agents |
+| `bench/README.md` | benchmark harness and measurement rules |
+| `tests/README.md` | test suite, fixtures, adding a test |
+| `tests/stm32/README.md` | pinned STM32 board (local input) |
+| `tests/fixtures/README.md` | parser fixture (local input) |
+| `cuda_probe/README.md` | offline kernel source and cubin rebuild |
 
 ## Relationship to OpenPDA
 

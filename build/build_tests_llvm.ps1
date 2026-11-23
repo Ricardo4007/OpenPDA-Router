@@ -86,7 +86,13 @@ foreach ($t in $tests) {
   if (-not $NoRun) {
     Write-Host "run test_$t"
     & $exe
-    if ($LASTEXITCODE -ne 0) { $failed += $t }
+    # 2 is the "this machine cannot run it" code (test_field_gpu without a GPU
+    # or without NVRTC); it is a skip, not a failure.
+    if ($LASTEXITCODE -eq 2) {
+      Write-Host "skip test_$t (unavailable)"
+    } elseif ($LASTEXITCODE -ne 0) {
+      $failed += $t
+    }
   }
 }
 

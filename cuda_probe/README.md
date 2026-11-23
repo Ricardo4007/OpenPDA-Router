@@ -1,0 +1,39 @@
+# cuda_probe
+
+The offline CUDA kernel source and the legacy header generator.  Nothing here
+is compiled by the normal build.
+
+| file | role |
+|---|---|
+| `field_kernels.cu` | the kernel text (`fg_prep`, `fg_seed`, `fg_round`); must stay byte-identical to the `R"CUDA(...)CUDA"` string in `src/field_gpu.cpp` |
+| `gen_headers.ps1` | legacy emitter that turns `field_kernels.cubin` / `.ptx` into byte-array headers |
+| `field_kernels.cubin`, `field_kernels.ptx`, `field_cubin.h`, `field_ptx.h` | generated and gitignored |
+
+The router embeds `src/field_cubin.inc` (tracked), not these files.
+`build/sync_cubin.py` regenerates the include from `field_kernels.cubin` and
+keeps the kernel string, `kCubinSourceHash` and the compute-capability
+constants in `src/field_gpu.cpp` in sync.  At runtime the blob is used only
+when the device matches `kCubinCcMajor`/`kCubinCcMinor`; every other GPU goes
+through NVRTC with the same kernel text.
+
+## Rebuild
+
+For the reference GPU (compute 8.9) and a consistency check:
+
+```powershell
+pwsh -File build/build_cubin.ps1
+python build/sync_cubin.py --check
+```
+
+For another GPU family, build and embed in two steps (see `README.md`,
+"GPU / CUDA"):
+
+```powershell
+pwsh -File build/build_cubin.ps1 -CudaArch sm_86
+python build/sync_cubin.py --arch sm_86
+```
+
+`build_cubin.ps1` needs nvcc and the MSVC/SDK paths; `-CudaRoot`,
+`-MsvcRoot`, `-SdkRoot` and `OPENPDA_CUDA_ROOT` override the discovery.
+`CUDA_OFFLINE.md` has the mechanism and the measured load times (its MinGW
+sections are historical).

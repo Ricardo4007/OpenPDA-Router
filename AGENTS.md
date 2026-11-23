@@ -9,6 +9,7 @@ Instructions for coding agents working in the OpenPDA-Router project.
 3. `PERF_BACKLOG.md` — workstreams and acceptance rules.
 4. `PERF_TUNING_LOG.md` — per-change A/B evidence and decisions.
 5. `BUG_AUDIT.md` — fixed and known-open defects.
+6. `tests/README.md` — test suites and the local-fixture policy.
 
 ## Working rules
 
@@ -17,8 +18,9 @@ Instructions for coding agents working in the OpenPDA-Router project.
   GCC PGO, GCC binaries and GCC-vs-Clang comparisons are retired; do not
   reintroduce them.
 - **Two performance boards only**: `tests/stm32/cmiv-stm32f103c8-bare.kicad_pcb`
-  and `tests/hades/HadesMicro/HadesMicro.kicad_pcb`.  s17, bare 4-layer and
-  17-open are correctness smoke tests, not benchmarks.
+  and `tests/hades/HadesMicro/HadesMicro.kicad_pcb` (both are local inputs and
+  are not tracked; put copies in place before running a gate).  s17, bare
+  4-layer and 17-open are correctness smoke tests, not benchmarks.
 - **Never trade quality for speed.**  Exact changes must be SHA-256 identical on
   both benchmark boards with the same opens and DRC classes.  Gated changes must
   not increase unconnected nets, DRC errors or router-created violations; get
@@ -40,5 +42,6 @@ Instructions for coding agents working in the OpenPDA-Router project.
 
 - Code, tests and docs updated together when behavior/schema changes.
 - `pwsh -File build/build_tests_llvm.ps1` and the `-SkipLto` profile pass.
-- Exact changes reproduce the four board SHA-256 values and all counters.
+- Exact changes reproduce the four board SHA-256 values (from the local board
+  copies) and all counters.
 - Report unresolved risks; do not hide them in a commit message.

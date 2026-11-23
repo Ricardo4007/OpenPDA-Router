@@ -401,9 +401,12 @@ pwsh -File build/build_llvm.ps1 -Out build/openpda-route-llvm.exe
 ```
 
 It uses the Visual Studio BuildTools headers/libs, `clang-cl`, `lld-link`,
-`-flto`, `-fprofile-generate`/`-fprofile-use`, and `/arch:AVX2`.  The delivered
-LLVM binary is checked by `gcc-issue/scripts/scan_avx_frame.py`; a non-clean
-result means the AVX2 path must be dropped (`/arch:SSE2`) before shipping.
+`-flto`, `-fprofile-generate`/`-fprofile-use`, and `/arch:AVX2`.  The CPU
+baseline, the compiler/SDK paths and the CUDA cubin target are parameters
+(`-Cpu avx512|baseline|avx|native`, `-ClangRoot`, `-MsvcRoot`, `-SdkRoot`,
+`-CudaArch`); see `README.md`, "Build parameters".  Build `-Cpu baseline` when
+the binary must also run on CPUs without AVX2, and treat an AVX-512 build as
+untested.
 
 Reproducibility:
 
@@ -413,9 +416,9 @@ Reproducibility:
   deterministic and has minimal layout noise, so it is the preferred screening
   tier.  Every final claim and delivery gate uses the frozen-profile PGO build
   on both sides.  Never compare `-SkipPgo` against PGO.
-- PGO training now runs the pinned STM32/Hades boards with `--threads 1` and
-  generous time budgets.  The resulting profile is still the only
-  non-reproducible input, so freeze it: `build_llvm.ps1` writes
+- PGO training now runs the pinned STM32/Hades boards (local copies) with
+  `--threads 1` and generous time budgets.  The resulting profile is still the
+  only non-reproducible input, so freeze it: `build_llvm.ps1` writes
   `<ObjDir>/openpda.profdata`, and `-Profile <file>` rebuilds byte-identically
   from it.  The current delivery profile and binary hashes are in
   `ARTIFACTS.md`; record a new pair after any retrain.
@@ -424,6 +427,9 @@ Reproducibility:
 pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-clean.profdata `
     -Out build/openpda-route-final.exe -ObjDir build_llvm_final
 ```
+
+`profiles/` is a local input and is not tracked by git; the profile, the
+delivery binary and the benchmark boards are described in `ARTIFACTS.md`.
 
 `-O3` is deliberately **not** used: measured with Clang 23.1.5 it took 30.4–30.9 s
 on the historical s17 board against 8.25 s for `/O2` (with PGO, LTO and either

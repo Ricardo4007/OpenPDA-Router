@@ -13,15 +13,15 @@
   B4 零 pass 停止 + C7 pad 标志缓存 + C8 score scratch + A6 heap 池 +
   A8 密封证书坐标 + C4 延迟 incumbent 评分 + C2 append-only 索引 +
   C3 per-item cell 缓存 + C6 pad guard 基础平面 + A3 packed cell）。
-  冻结 profile：`profiles/openpda-clean.profdata`，
+  冻结 profile：`profiles/openpda-clean.profdata`（本地文件，不入 git），
   SHA-256 `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`；
   `/Brepro` + 冻结 profile 可字节复现。P0 交付备份在
   `build/openpda-route-p0.exe`，SHA-256 `2915456A...D90D3E`。
   GCC 构建、GCC PGO、GCC 二进制和 GCC-vs-Clang 对照全部退役，不再更新或测量。
   本文件下方 2026-11-18/19 的 GCC 段落只作历史记录。
 - **性能基准只有两块板**：STM32 `cmiv-stm32f103c8`（prepared bare）和
-  `tests/hades/HadesMicro/HadesMicro.kicad_pcb`。s17 / bare 四层 / 17-open
-  只作正确性 smoke，不再作为性能决策依据。
+  `tests/hades/HadesMicro/HadesMicro.kicad_pcb`（两者均为本地文件，不入 git）。
+  s17 / bare 四层 / 17-open 只作正确性 smoke，不再作为性能决策依据。
 - **GPU 窗口 parity 是 P0 正确性问题**：`field_gpu` 的窗口边界/层边/过孔边
   必须逐 cell 与 CPU 一致；修好前 `--gpu` 仍视为 experimental，见
   `PERF_BACKLOG.md` E0。

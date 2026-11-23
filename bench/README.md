@@ -7,6 +7,10 @@ Performance decisions use exactly two boards (`PERF_BACKLOG.md`):
 - **Hades Micro**: `tests/hades/HadesMicro/HadesMicro.kicad_pcb` (SHA-256
   `7265FC8B...`), via `hades_route.py`.
 
+Both boards are local inputs and are not tracked by git; the STM32 copy is
+described in `tests/stm32/README.md`, the Hades Micro design comes from the
+upstream HADES hardware project.
+
 s17, the bare 4-layer board and 17-open are correctness smoke tests only.  GCC
 is retired; every build in this directory means the Clang binary from
 `build/build_llvm.ps1`.
