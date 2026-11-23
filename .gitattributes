@@ -1,0 +1,40 @@
+# Byte-exactness policy.
+#
+# The SHA-256 values in ARTIFACTS.md and tests/*/README.md are computed over
+# working-tree bytes (bench/perf_bench.py hashes the files as read), so a clone
+# that rewrites line endings would invalidate the exactness gate.  Files that
+# participate in a pinned hash are `-text`: git stores and checks them out
+# byte-for-byte and never applies CRLF conversion.
+#
+# The last matching pattern wins, so the generic rule comes first.
+* text=auto
+
+# Router sources: hashed by bench/perf_bench.py source_hash().
+*.cpp -text
+*.hpp -text
+*.inc -text
+*.cu -text
+
+# Pinned KiCad fixtures and their companions.
+*.kicad_pcb -text
+*.kicad_sch -text
+*.kicad_mod -text
+*.gbr -text
+*.drl -text
+*.sch -text
+*.net -text
+*.lib -text
+*.mod -text
+*.dcm -text
+*.pos -text
+
+# Batch files are line-oriented for cmd.exe.
+*.bat text eol=crlf
+
+# Binary inputs and archives.
+*.profdata binary
+*.cubin binary
+*.ptx binary
+*.zip binary
+*.pdf binary
+*.png binary

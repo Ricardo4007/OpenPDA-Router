@@ -1,0 +1,57 @@
+# Build outputs (scripts and the frozen delivery profile stay trackable)
+# The whitelist is by extension, not by file name: a new helper script in
+# build/ must not disappear silently because nobody added a `!` line for it.
+/build/*
+!/build/*.ps1
+!/build/*.py
+!/build/*.bat
+/build_*/
+/profiles/*
+!/profiles/*.profdata
+
+# Object files, binaries and LLVM instrumentation
+**/*.obj
+**/*.o
+**/*.exe
+**/*.pdb
+*.profraw
+
+# Generated CUDA headers / cubin / PTX
+/cuda_probe/field_cubin.h
+/cuda_probe/field_ptx.h
+*.cubin
+*.ptx
+
+# Python scratch
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local scratch dirs and logs (bench/perf tooling writes both)
+/tmp/
+*.log
+
+# KiCad autosaves / backups / caches in the pinned fixtures
+# (opening a fixture also creates <board>.kicad_pro and a *.lck lock file)
+*.kicad_prl
+*.kicad_pro
+*.lck
+fp-info-cache
+*.bak
+*.kicad_sch-bak
+*.kicad_pcb-bak
+*-backups/
+
+# Local experiment outputs (the comparison is reproducible, its tree is not
+# published)
+/experiments/
+
+# OS / editor / tooling caches
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+.cache/
+.clangd
+.pytest_cache/
+.mypy_cache/

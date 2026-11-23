@@ -1,0 +1,951 @@
+# Performance tuning log
+
+Updated: 2026-11-19.  Companion backlog: `PERF_BACKLOG.md`.
+
+This log is append-only.  Every performance change (accepted or rejected) gets
+one entry.  Measurements use only the two benchmark boards:
+
+- **STM32**: `cmiv-stm32f103c8`, pinned bare board
+  `tests/stm32/cmiv-stm32f103c8-bare.kicad_pcb`
+  (SHA-256 `ECF14BF5DC09EAF6C1E3AECBC01EC9687C1C6409D9C82FC518BB318FAC41AD7E`),
+  then GND on the signals output.  Fixture notes: `tests/stm32/README.md`.
+- **Hades**: `tests/hades/HadesMicro/HadesMicro.kicad_pcb`
+  (SHA-256 `7265FC8B3A9F1D244AAEB9A458F27F0B586F7F758EF02F9084EEC0352CC5D26C`)
+  through `bench/hades_route.py`.
+
+s17, bare 4-layer and 17-open are retired from performance decisions; any
+numbers for them in older documents are historical only.
+
+Build policy: Clang 23.1.5 `clang-cl /O2 /arch/AVX2 /MT -flto` + PGO.  GCC builds
+and comparisons are retired.  Use two tiers and never mix them:
+
+- **dev screening**: `build_llvm.ps1 -SkipPgo` on both sides.  Fast (~2 min),
+  `/Brepro`-reproducible, minimal layout noise; use it to screen algorithmic and
+  structural changes.
+- **delivery gate**: frozen-profile PGO+LTO on both sides; every final claim and
+  every "accepted" entry uses this tier.
+
+A mixed A/B (`-SkipPgo` vs PGO) is invalid: A1 measured PGO alone at ~7-10% on
+these boards, so it hides or invents a win.  Layout/inlining work (E4 outlining)
+must be judged in the delivery tier.  Record the profile SHA-256 with the binary
+SHA-256 (see `ARTIFACTS.md`).
+
+## Entry template
+
+```
+### YYYY-MM-DD - <backlog ID> - <short title>
+
+- Build / SHA-256:
+- Source state:
+- Board / phase:
+- Command:
+- Rules:
+- Wall clock:
+- Opens before -> after:
+- DRC: unconnected / errors / violations (class notes):
+- Board SHA-256:
+- Quality class: exact | gated
+- Verdict: accepted | rejected | informational
+- Notes:
+```
+
+Since E1 (2026-11-19), `field_seconds` is the total field compute time
+(consumed + discarded, summed over workers, nested cycles included);
+`wasted_field_seconds` is the discarded subset.  Old `field_seconds` numbers
+measured consumed precomputed fields only and are not comparable.  Use
+`seconds` for wall comparisons.
+
+## 2026-11-19 - policy baseline - pre-P0 delivered Clang PGO
+
+- Build: `build/openpda-route-pre-p0.exe`
+  SHA-256 `EFDEB174DE1505EC314C09FD42E4B40CBDAE7C15FED2DD16A9D2A2CB25B2B6CA`.
+- Source state: delivered source before the P0 early-stop change.
+- STM32 signals: 48 -> 0 opens, 1.09 s.
+- STM32 GND: 26 -> 1 open, 1.16 s.
+- Hades signals: 160 -> 6 opens, 20.2 s.
+- Hades GND: 99 -> 1 open, 25.6 s.
+- Hades DRC: two pre-P0 runs measured 7 unconnected / 238 violations and
+  8 / 305; the refill is not byte-stable.  The 8/305 run had 33 via + 25 track
+  dangling items.
+- Historical s17/bare/17-open numbers are intentionally omitted; they are no
+  longer benchmark boards.
+- Verdict: informational baseline.
+
+## 2026-11-19 - P0 - field early stop at the first source
+
+- Build: `build/openpda-route.exe`
+  SHA-256 `2915456AAA1C9C56DBFC6A8E5D97C2CD71EF1C57DECD8644D6B2AFF5DBA90D3E`.
+- Source state: `FieldSpec::sources` set by every production `compute_field`
+  call; CPU Dijkstra stops when the heap cannot beat the closest source cell.
+- STM32 signals: 48 -> 0 opens, 0.55 s (was 1.09).
+- STM32 GND: 26 -> 1 open, 1.04 s (was 1.16).
+- Hades signals: 160 -> 6 opens, 8.9 s (was 20.2).
+- Hades GND: 99 -> 1 open, 6.4 s (was 25.6).
+- Hades full bench DRC: 7 unconnected / 250 violations; previous same-input
+  run was 8 / 305 with more dangling copper.  The 7 / 238 run is a different
+  refill.
+- Board SHA-256:
+  - STM32 signals output `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9`.
+  - STM32 GND output `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3`.
+  - Hades signals (cycles=1 control input) `EA46D60F4E6DA34BBB2CFE238D16B2183235EABCC1033F9D51D3AA28CD8E475D`.
+  - Hades GND (same control input) `41B2B0EA17B041A0392C8E4C864E25A71EE68E7E2A2B87C1E0856959C6B755C4`.
+- Exactness: the early-stop and full-field binaries produced identical SHA-256
+  boards on STM32 signals/GND and Hades signals/GND (and on the historical
+  s17/bare/17-open smoke boards).  Relaxations: STM32 signals 37.6M -> 15.6M;
+  STM32 GND 47.8M -> 21.4M; Hades signals 331.6M -> 113.2M; Hades GND
+  346.4M -> 78.8M.
+- STM32 DRC note (2026-11-19, measured by `bench/perf_bench.py` on the
+  pinned fixture): the **two-phase** signals+GND run leaves 4 unconnected /
+  31 violations (2 hole_clearance errors, 28 lib_footprint_mismatch warnings,
+  1 track_dangling), while the router report says GND 26 -> 1 open.  The 0/31
+  figure in `RESULTS_SESSION.md` is the **four-step** `drive_loop.py` chain
+  (signals, gnd, targeted `+3.3V,+3.3VA,/HSE_IN`, signals), not this two-phase
+  benchmark.  Both numbers are correct for their own command; do not mix them.
+- Quality class: exact.
+- Verdict: accepted.
+
+## 2026-11-19 - quality decision - clearance-rejection wall
+
+- This is not a performance entry; it constrains every future search change.
+- A/B on the same source: keep the pass-scoped hard wall (current), restore it
+  at the end of the net, or disable it.
+- Results before the policy change: zoneless four-layer 91 / 110 / 117
+  unconnected after refill+DRC (violations 184 / 184 / 182); Hades signals
+  6 / 5 / 7 opens; s17 29 / 29 / 29; STM32 0/1 for all three.
+- Decision: **keep the hard wall**.  Restoring it loses 19 connections on the
+  hard board for a one-connection gain on Hades.  Region rejections still
+  restore because those paths are geometrically legal.  Code unchanged;
+  comments and `BUG_AUDIT.md` #10 corrected.
+- Quality class: exact (decision only).
+- Verdict: accepted decision.
+
+## 2026-11-19 - queue (planned, not measured)
+
+- E0 GPU window parity: P0 correctness; first independent lane.
+- E1 instrumentation: must land before the next A/B entries.
+- A1 magic division, A2 via guard planes, A4 window-local dist, A6/A7 buffers.
+- B1 proven/ripped precompute skip, B2 sealed-window termination.
+- C1 clusters_of spatial index, C4 open-only incumbent.
+- D1 GND one-plane-field variant (gated), D2 A*/bidirectional (gated).
+- Expected entry order: E1 -> A1/B1/C1 -> A2/A4/A6/A7 -> B2/C4 -> E0 -> D1.
+
+## 2026-11-19 - bench fixture - pin the STM32 inputs
+
+- Not a performance change; this records the benchmark provenance.
+- Copied from `%TEMP%\opencode\stm\` into `tests/stm32/`:
+  - `cmiv-stm32f103c8-bare.kicad_pcb` from `b_bare.kicad_pcb`,
+    SHA-256 `ECF14BF5DC09EAF6C1E3AECBC01EC9687C1C6409D9C82FC518BB318FAC41AD7E`.
+  - `cmiv-stm32f103c8.kicad_pcb` from `orig.kicad_pcb`,
+    SHA-256 `DF7ECE4E0B633ED6FECAFBC9C35E1AD7482B6991E0D53C88D8E6773254DB20B7`.
+  - `cmiv-stm32f103c8-routed.kicad_pcb` from `b_routed.kicad_pcb`,
+    SHA-256 `0860106BBF5D83F9C9C63CFB74EE279C735E6060021BAFE1E391A081D46DC901`.
+- Verified byte-identical to the temporary originals; outline 49.05 x 34.05 mm.
+- Re-ran `kicad-cli 10.0.8 pcb drc --format json` on the pinned bare board:
+  65 unconnected / 31 violations by class (1 copper_edge_clearance,
+  2 hole_clearance, 28 lib_footprint_mismatch warnings).  This matches the
+  recorded baseline; the `lib_footprint_mismatch` warnings are environment
+  artifacts and are reported separately.
+- Quality class: exact (provenance only).
+- Verdict: accepted fixture.
+
+## 2026-11-19 - E1 - instrumentation and honest reporting
+
+- Build: `build/openpda-route-e1-pgo.exe`
+  SHA-256 `7F25CB3E752802ED04A363E361372AE571ADEAB188251EE097B327F470FD7D64`
+  (Clang 23.1.5 PGO+LTO; a `-SkipPgo` control was also built and matched).
+- Source state: E1 only; `field_gpu.cpp` was unchanged when these binaries were
+  linked.  The lane's edits: `router.hpp`, `router.cpp`, `main.cpp`,
+  `tests/test_router.cpp`.
+- Semantics change: `field_seconds` now counts **every** field computation
+  (consumed or discarded, CPU or GPU backend), summed over workers, including
+  nested `--cycles` sub-runs.  `wasted_field_seconds` is the discarded subset.
+  `fields` still counts consumed escalation levels.  Old `field_seconds`
+  numbers are not comparable.
+- STM32 signals: 48 -> 0 opens; board
+  `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9`.
+- STM32 GND: 26 -> 1 open; board
+  `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3`.
+- Hades signals: 160 -> 6 opens (cycles=0 control run); board
+  `1DFAB4B437DB1E140BD47C1016CC43988A9FF88D1537F9EA2C15252448808D04`.
+- Hades GND: 98 -> 4 opens (same control run); board
+  `60C8BE644FF002A188B0578316677FE8D4DB6894AA7A20C997AF38CF17F0B7A8`.
+- Hades control command: `hades_route.py --close-rounds 0 --no-refill` with the
+  router defaults.  Do not compare these opens with the full-bench 99 -> 1
+  entry, which refills and runs the close round; exactness here is
+  baseline-vs-E1 under the identical command.
+- Exactness: both hashes are identical for the baseline binary, the E1
+  `-SkipPgo` binary and the E1 PGO+LTO binary.  STM32 DRC is unchanged at
+  4 unconnected / 31 violations for the two-phase benchmark.
+- New report keys: `precompute_seconds`, `precomputed_fields`, `wasted_fields`,
+  `wasted_field_seconds`, and `stages{build,passes,precompute,stitch,plan,pack,
+  window_repair,lns,prune,cycles,unaccounted}`.  `CLI.md` documents them.
+- Sample accounting (E1 PGO):
+  - STM32 signals: seconds 0.606, field_seconds 0.720,
+    precompute_seconds 0.035, precomputed 20, wasted 0;
+    stages partition 0.605 + unaccounted 0.001.
+  - Hades signals (`--cycles 2`): seconds 15.649, field_seconds 18.092,
+    precompute_seconds 5.012, precomputed 160, wasted 62 (4.346 s);
+    stages partition 15.587 + unaccounted 0.062.
+- Tests: `test_router` green under the Clang diagnostic profile, including the
+  new `test_stage_accounting` and `test_cycle_accounting`; `pytest` green;
+  CLI-doc check green.  The LTO suite is rerun in the merged gate.
+- Quality class: exact.
+- Verdict: accepted.
+
+## 2026-11-19 - E1 - old field_seconds is not a speed metric
+
+- The E1 change only fixes accounting; it does not make the router faster or
+  slower.  Repeats of one binary varied 14.6-18.7 s on Hades signals, so do not
+  read the new totals as a regression.  Use `seconds` for wall comparisons and
+  `field_seconds` only to explain where the wall went.
+
+## 2026-11-19 - E0 - GPU window parity (P0 closed)
+
+- Build: `build/openpda-route-gpu.exe`
+  SHA-256 `D60C7A25C5BC50509567B18BFEB92ECE29B6A3705902597FAE413EE507C9D68A`
+  (Clang -SkipPgo; the delivered PGO binary is rebuilt after the lane merge).
+- Root cause (not the kernel): the occupancy-plane upload cache was keyed on
+  `(address of the Grid object, Grid::version)`.  `Grid::version` starts at 0
+  and a stack `Grid` can reuse the previous object's address, so a fresh board
+  with the same address/version skipped the upload and the GPU computed on the
+  previous board's `occ/fixed/hist` planes.  The LTO vs no-LTO difference was
+  stack layout, not a race.
+- Fix: `planes_match()` memcmps the staged host image against
+  `occ/fixed/via_ok/via_ok_fixed/hist` on every cache hit; the
+  `(address, version)` pair is only a hint.  Also fixed: a zero-size rectangle
+  (`x1 == x0`) is a legitimate one-cell window (the GPU no longer widens it to
+  the whole board), an off-board rectangle is clamped like the CPU, and the
+  seed filter uses the derived inclusive cell window instead of the raw nm
+  rect.  The GPU now refuses specs it does not implement (`allowed_layers !=
+  0xFF`, `--permissive-via`, region `allow`, restricted `layer_dirs`, >8
+  layers) instead of silently differing.  The kernel and cubin are unchanged
+  (`sync_cubin.py --check`: `string == .cu: True`, hash `0x496F6BA6E7A7EDA9`).
+- Test matrix (every cell, never a sample): 306 window/layer/via/rip/delta
+  cases (whole board, all edges, four 3x3 corners, 1x1/1xN/Nx1, partly outside
+  left/top/right/bottom, fully outside, non-cell-aligned; L=2/4/8; via+rip, no
+  via, no rip; delta 1024/7), 10 cost-edge cases, empty/impassable/out-of-window
+  seeds, the 200x120 window case, the 1301x901 whole board and a real 400x300
+  window on it, a same-address/same-version cache regression, via-site
+  exemptions, and blob == NVRTC == PTX.  All green under both Clang profiles;
+  the restored old key fails the new regression test as designed.
+- STM32 (`--gpu --gpu-min-area 100000`; the default 5M gate is larger than the
+  board): 97 GPU fields, **0 rejections, 0 declines**;
+  signals `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9`,
+  GND `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3`,
+  both equal to the CPU P0 reference.  My own repeat: signals 0.46 s,
+  GND 0.63 s (GPU), `backend = gpu-delta`.
+- Hades (stripped, rules incl. `--no-rip`): 225 GPU fields, 0 rejections,
+  0 declines; GPU == CPU on both phases (signals 26 opens,
+  `D003A3D1D194A44683FCFD0AC3996C519798FED66442E06EC4741C40958CCF87`;
+  GND 55 opens,
+  `EEC148740D0DD9409BB2EFF4FD0D1A785A5901F280AB8481830DE83759AFB258`).
+  There is no delivered Hades reference hash; GPU == CPU is the claim.
+- Cost: the content check is one memcmp per GPU field (~0.45 ms for a 9.4 MB
+  plane image vs ~0.42 ms memcpy plus ~0.9 ms PCIe for the upload it avoids).
+- Residual risks: the kernel's `FG_LIM` distance cap needs >=429
+  maximum-penalty moves to reach; `field_is_sound` would reject and recompute
+  on the CPU, so it cannot corrupt a board.  Device-side races are argued from
+  the Bellman fixpoint and stress-tested (delta 7/64, 2/4/8 layers, three
+  kernel paths, 10 repeats), not proven by a race detector.
+- Quality class: exact (field parity; board hashes identical).
+- Verdict: accepted; E0 closed.
+
+## 2026-11-19 - C1 - `clusters_of` spatial index (exact, no wall win)
+
+- Build: `build/openpda-route-c1.exe`
+  SHA-256 `40732A318203F9747C5332495A15E321C763F5037F9D6ABB3F30858E60DA48FC`
+  (Clang -SkipPgo; a same-source control with the old pairwise loop was built
+  for the interleaved A/B).
+- Change: `clusters_of` queries the existing `ItemIndex` per member and applies
+  the unchanged `shares_layer` / `overlaps` / `touches` predicate; union-find is
+  over board item indices.  The bucket-interval argument proves the query is a
+  superset of every joining pair, and the emit loop still walks `members`
+  ascending, so the partition is item-for-item identical.  New
+  `test_cluster_index_partition` asserts the exact ordered grouping on a
+  14-item fixture (corner/edge joins, 0.15 mm near-miss, net filter, same-bbox
+  different layer, determinism).
+- Exactness: STM32 signals/GND and Hades signals/GND SHA-256 are identical to
+  the E1 baseline (all four hashes; see the E1 entry).  Opens are unchanged.
+- A/B (interleaved, 4 rounds, medians; both `-SkipPgo -flto`):
+  - STM32 GND `--threads 1` report seconds 0.9889 -> 1.0021 (+0.013 s).
+  - Hades signals report seconds 8.0988 -> 8.1578 (+0.059 s).
+  - Hades GND report seconds 7.0371 -> 7.0735 (+0.036 s).
+  These are inside the ~5% run-to-run noise; the first non-interleaved session
+  showed 11-20% "wins" that were machine drift from the other lanes' builds.
+- Actual cost of the function (instrumented, same source): STM32 signals
+  0.84 -> 1.08 ms (510 calls), STM32 GND 1.97 -> 1.84 ms (226), Hades signals
+  30.3 -> 27.1 ms (3257), Hades GND 11.8 -> 13.4 ms (1151).  The whole function
+  is <=35 ms per run, not 0.2-0.5 s.  Microbenchmark: a 380-item net refresh
+  0.50 -> 0.07 ms (7.2x); a whole-board 112-net refresh 0.939 -> 0.523 ms.
+- Quality class: exact.
+- Verdict: accepted as an exact scalability/cleanup change, **not credited as a
+  speed win**.  The backlog's 0.2-0.5 s expectation was wrong; do not quote C1
+  as a wall-clock improvement on STM32/Hades.  The partition test and the
+  7x large-net microbenchmark are the reason to keep it; reverting the one
+  function is safe if the maintenance contract is unwanted.
+- Process note: between 22:03 and 22:16 an in-flight A1 `field_cpu.cpp` had
+  x/y transposed in its fast-division path, so *any* binary built in that
+  window diverged from E1 regardless of C1.  A1 fixed it at 22:16; this C1
+  binary is post-fix and exact.  Do not reuse artifacts built in that window.
+
+## 2026-11-19 - A1 - exact fast division in the CPU field pop loop
+
+- Build: `build/openpda-route-a1-pgo.exe`
+  SHA-256 `0E5FB88166CAEE4C24E4503C23927B3A560F55F642A9F7591C944A82A73FF51C`
+  (Clang 23.1.5 PGO+LTO).  `-SkipPgo` control:
+  `build/openpda-route-a1.exe`
+  SHA-256 `39A372556988F19D437BD93815A7B61DA5B296EA531AD7F116D5B48C2EC3B159`.
+- Change: `src/field_cpu.cpp` only.  `u/N`, `u%N`, `rem/W`, `rem%W`
+  in the per-pop loop and the seed loop are replaced by a 32x32->64
+  multiply-shift `FastDiv`.  For divisor `d`, `s = floor(log2 d)`,
+  `P = ceil(2^(32+s)/d)`, `E = P*d - 2^(32+s)`; the floor is exact when
+  `n*E < 2^(32+s)`.  The setup re-checks `max_n*E < Q` with the real numerator
+  bound and falls back to `/` if it cannot prove exactness; `d == 0` also
+  falls back.  Powers of two use `P = 2^31` and are exact on the full 32-bit
+  range.  The domain `n < 2^31` covers `u < L*N` and `rem < N`; `plane` is a
+  positive int.  `Grid::idx` and every header are unchanged.  `field_is_sound`
+  deliberately keeps plain `/`/`%` so it remains an independent validator.
+- Machine-check against the verbatim-extracted helper: 52.7G boundary checks,
+  156.5M checks for every divisor in [1, 2^20] at the real board bounds, 67.1M
+  dense checks, and 40M random divisor/n checks; 0 failures.
+- Exactness: STM32 signals/GND and Hades signals/GND SHA-256 are identical to
+  the E1 baseline, with identical relaxations:
+  STM32 signals 15,577,607; STM32 GND 21,380,510;
+  Hades signals 128,292,163; Hades GND 85,267,879.
+- A/B (PGO vs PGO, paired alternating rounds, medians):
+  - `--threads 1`: field_seconds STM32 signals 0.514 -> 0.464 (-10.7%),
+    STM32 GND 0.907 -> 0.825 (-9.3%), Hades signals 11.20 -> 9.54 (-14.5%),
+    Hades GND 5.39 -> 4.94 (-9.4%).  Wall follows (-6.9% to -13.5%).
+  - default threads: field_seconds -5.3% to -9.9%, wall -3.8% to -9.0%.
+  - My independent STM32 run: signals 0.52 s / GND 0.98 s, both exact.
+- Control rule: a `-SkipPgo` build is **not** a fair timing control against the
+  PGO baseline; PGO alone is worth ~7-10% here.  Build both sides with the same
+  profile for A/B.  (Hash gates may use either profile.)
+- Quality class: exact.
+- Verdict: accepted.
+
+## 2026-11-19 - delivery - E0+E1+A1+C1 merged PGO+LTO
+
+- Build: `build/openpda-route.exe`
+  SHA-256 `0E6F9F716A896025415C6311351183BD36E5C21C9F367DB5F5F2A1E69F1C85E4`
+  (Clang 23.1.5 `/O2 /arch:AVX2 /MT -flto` + PGO).  The previous P0 delivery is
+  kept as `build/openpda-route-p0.exe`
+  (`2915456AAA1C9C56DBFC6A8E5D97C2CD71EF1C57DECD8644D6B2AFF5DBA90D3E`).
+- Contents: E0 GPU window parity, E1 instrumentation, A1 fast division,
+  C1 cluster spatial index.  Kernel/cubin unchanged.
+- Source state: git `26c88d5 +dirty`; router source hash
+  `8AC3A4814A60149D7A8FB03771E8F1572A6EA2C6977A1F9056CD8987A1812218`.
+- Exactness: STM32 signals/GND and Hades signals/GND SHA-256 are identical to
+  the E1 baseline; opens 48->0 / 26->1 and 160->6 / 98->4.  STM32 two-phase
+  DRC 4 unconnected / 31 violations (3 copper), unchanged.
+- GPU: STM32 `--gpu --gpu-min-area 100000` reproduces the same two CPU hashes
+  with `backend=gpu-delta`, 0 self-check rejections; Hades GPU == CPU.
+- Timings (idle machine, medians): STM32 signals 0.545 s at `--threads 1`,
+  0.523 s at 28 threads; GPU signals 0.388 s / GND 0.536 s.  A1's paired A/B
+  remains the speed evidence; this entry only certifies the merged delivery.
+- Tests: full Clang suite green under both LTO and the no-LTO diagnostic
+  profile (`build/clang-tests-merged-lto`,
+  `build/clang-tests-merged-diag`); `pytest` exit 0; CLI-doc check
+  77 flags / exit 0.
+- Quality class: exact.
+- Verdict: current delivery.  Future A/B must use this binary (same profile)
+  as the baseline, not the E1 or P0 binary.
+
+## 2026-11-19 - merged-full - official two-board run
+
+- Build: `build/openpda-route.exe`
+  SHA-256 `0E6F9F716A896025415C6311351183BD36E5C21C9F367DB5F5F2A1E69F1C85E4`
+  (E0+E1+A1+C1, Clang PGO+LTO).  Harness:
+  `perf_bench.py --router build/openpda-route.exe --out-dir <tmp> --tag merged-full`.
+- STM32 signals: 48 -> 0 opens, **0.58 s** (P0 0.55, E1 0.68); board
+  `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9`.
+- STM32 GND: 26 -> 1 open, **0.93 s** (P0 1.04, E1 1.29); board
+  `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3`.
+- STM32 two-phase DRC: 4 unconnected / 31 violations (3 copper; unchanged).
+- Hades signals: 160 -> 6 opens, **7.30 s** (P0 8.9; E1 control not directly
+  comparable); board
+  `4EE936EAD16DFB5BBEFD34908EF8AB2579FE4DCDC4326384BDC19CDA471E444D`.
+- Hades GND: 99 -> 1 open, **5.80 s** (P0 6.4); board
+  `08626B4766C12DD65D00218679C50FEEFB6418A47E558DB0D37562179FE07E51`.
+- Hades full bench: 26.4 s; bench DRC 7 unconnected / 263 violations (the
+  refill is not byte-stable; P0 measured 7 / 251).  The stripped/refilled input
+  board hash differs between those two runs (P0 `E85C2BA9...`, merged
+  `13C5124A...`), so the 12 extra `shorting_items` are refill variation, not a
+  code regression.  Same-command controls (E1, A1, C1) are byte-exact.
+- The Hades board hashes here come from the full bench (refill + close round),
+  so they are not the `--close-rounds 0 --no-refill` control hashes in the E1
+  entry; only same-command comparisons are valid.
+- Single-run wall clock, machine otherwise idle; the A1 paired A/B remains the
+  speed evidence (-3.8% to -13.5% wall).  This entry certifies the delivered
+  binary and records the official chain.
+- Quality class: exact (same opens and DRC classes as P0 on both boards).
+- Verdict: informational, accepted as the current delivery.
+
+## 2026-11-20 - B1 - skip proved/ripped precompute fields
+
+- Builds: `build/openpda-route-b1-pgo.exe`
+  SHA-256 `7D61FD06E6DE8C1177199384036ADB88ACB6C39ABE944A36819D996DDDD933B9`
+  (PGO+LTO candidate); `build/openpda-route-b1.exe`
+  SHA-256 `7F934DC5667F7775F0A7BE27CDC6EB7489896ED8B3C318E1AC50CA2900C86D60`
+  (`-SkipPgo` control).
+- Change: `src/router.cpp` only.  `prepare_job` is split into
+  `prepare_job_source` (cluster order, source cluster, `job.key`) and the
+  cell-list body.  The batch worker checks `ripped_nets.contains(net)` and
+  `proven.contains(job.key)` before the cell lists, the `dist.assign`, and
+  `compute_job_field`.  The key uses the same `cluster_order` / `by_size[0]` /
+  `cluster_signature` / `cluster_key` as the consumer's `proven_key`.
+  Skipped jobs are not `precomputed_fields`, `field_seconds` or `wasted_*`;
+  fields still computed and later discarded are still counted.
+- Monotone proof: `proven` and `ripped_nets` are insert-only for the life of the
+  phase; the consumer tests both before the precomputed-field lookup, so a
+  skipped key could never have been consumed.  `open_of`, cluster count and
+  target emptiness are deliberately **not** used because commits can change
+  them before the consumer runs.
+- Exactness: STM32 signals/GND and Hades signals/GND SHA-256 identical to the
+  merged delivery; opens 48->0 / 26->1 and 160->6 / 98->4; `fields` and
+  `field_relaxations` identical; STM32 two-phase DRC identical
+  (4 unconnected / 31 violations).  Hades control DRC unconnected 11 in both;
+  the violation total varies with the refill (see below).
+- Waste removed: Hades signals 62/62 precomputed fields (1.751 s field CPU,
+  1.161 s precompute wall); STM32 GND 4/4 (0.146 s field CPU, 0.149 s wall).
+  STM32 signals and Hades GND had no waste and skip nothing.
+- A/B (PGO vs PGO, 4 paired alternating rounds, medians):
+  - Hades signals 7.359 -> 6.609 s (-10.2%); STM32 GND 0.896 -> 0.802 s
+    (-10.4%); net over the four phases -0.52 s.
+  - STM32 signals 0.480 -> 0.522 s and Hades GND 6.618 -> 6.900 s are **not**
+    caused by the skip (those phases skip nothing).  The same source built
+    three times gave three PGO binaries with STM32 signals field_seconds
+    0.553-0.635 s; `/O2 + LTO + PGO` layout is not reproducible with the
+    current time-budget-limited training.  This is E4/E7 work, not a B1
+    regression.
+- Full-bench caution: Hades full-bench wall and DRC differ run-to-run because
+  the input is stripped and refilled each time (stripped SHA `13C5124A...` vs
+  `1792E617...` in two runs); do not use a single full-bench wall as A/B.
+  Same-command controls are byte-exact.
+- Tests: `test_router` green under both Clang profiles; `pytest` green.
+- Quality class: exact.
+- Verdict: accepted.  Delivery is rebuilt after E4 retrains PGO on the pinned
+  boards; the B1 candidate itself is not installed.
+
+## 2026-11-20 - E4 - PGO retrain on the pinned boards + frozen profile
+
+- Build: `build/openpda-route.exe`
+  SHA-256 `A74ADE9E3C39B7F2877F500125A0F003F3F596844EAC330D2D91F7FB9F328680`
+  (Clang 23.1.5 PGO+LTO).  Profile: `build/openpda-e4.profdata`
+  SHA-256 `ACEEF94B2F8F9D59F445AA17AFF512CEACD8BFAB0DCA9EB30D4D8EDA5B00C2E5`.
+- Build changes (`build/build_llvm.ps1`):
+  - training now uses the pinned `tests/stm32/...-bare.kicad_pcb` and a
+    stripped `tests/hades/...` board, with the Hades bench rules
+    (`--batch 7 --pair-order nearest --cycles 2`), not `%TEMP%` copies;
+  - generous time budgets (180 s STM32, 300 s Hades) so a training run is not
+    cut short by machine load;
+  - `--threads 1` for training, so control flow and profile counters do not
+    depend on thread scheduling;
+  - `-Profile FILE` rebuilds from a frozen profile;
+  - `/Brepro` on the link.
+- Reproducibility:
+  - two `-SkipPgo` builds of one source are **byte-identical**
+    (`48593FB3...`);
+  - two PGO builds from the same frozen profile are **byte-identical**
+    (`A74ADE9E...`), and the in-run build `e4e` equals the frozen rebuilds;
+  - two independent *training* runs still produce different profiles/layouts
+    (`e4c` `EB9B2A28...` vs `e4d` `ACC65566...`), so the profile is the only
+    non-reproducible input.  Freeze it after training; record its hash.
+- Exactness (20 boards across the A/B): STM32 signals/GND and Hades
+  signals/GND SHA-256 identical to the merged delivery
+  (`A62C1C13...`, `11F39963...`, `1DFAB4B4...`, `60C8BE64...`), opens
+  unchanged, `fields`/relaxations unchanged.  The candidate includes B1.
+- A/B vs the merged delivery on stable controls (median, 3 paired rounds for
+  STM32, 2 for Hades; this compares B1+E4 as a package):
+  - STM32 `--threads 1`: signals 0.646 -> 0.685 s (+6.1%, layout noise; B1
+    skips nothing on signals), GND 1.180 -> 1.038 s (-12.1%);
+    field_seconds +7.0% / -13.2%.
+  - STM32 default threads: signals 0.638 -> 0.628 s (-1.7%),
+    GND 1.196 -> 1.010 s (-15.5%); field_seconds -1.5% / -17.7%.
+  - Hades control (`--close-rounds 0 --no-refill`, `--cycles 2`):
+    signals 11.696 -> 11.228 s (-4.0%), GND 11.264 -> 11.036 s (-2.0%);
+    field_seconds -10.2% / +1.1%.
+  The GND wins are B1's removed waste plus the retrained layout; the signals
+  delta is within layout noise.  Net over the phases is positive.
+- Delivery: installed as `build/openpda-route.exe`.  The merged
+  `0E6F9F71...` binary is kept as a control.
+- Tests: full Clang suite green under LTO
+  (`build/clang-tests-final-lto`) and the no-LTO diagnostic profile
+  (`build/clang-tests-final-diag`); `pytest` exit 0; CLI-doc check exit
+  0.
+- Quality class: exact.
+- Verdict: accepted.  Future delivery rebuilds should use the frozen profile;
+  retraining is allowed but must record a new profile and binary SHA.
+
+## 2026-11-20 - final-full - delivery smoke (not A/B)
+
+- Build: `build/openpda-route.exe`
+  SHA-256 `A74ADE9E3C39B7F2877F500125A0F003F3F596844EAC330D2D91F7FB9F328680`.
+- STM32 signals 0.79 s / GND 1.05 s; both board hashes exact; DRC
+  4 unconnected / 31 violations (3 copper), unchanged.
+- Hades signals 11.30 s / GND 12.50 s, full bench 41.6 s; opens 160->6 /
+  99->1; bench DRC 7 unconnected / 243 violations.
+- The full-bench wall is **not** an A/B: the Hades input is stripped and
+  refilled each run, and the refill is not byte-stable (stripped SHA and
+  `shorting_items` vary).  The stable control medians in the E4 entry are the
+  speed evidence.  This entry only certifies the delivered chain runs and
+  keeps the same opens/DRC classes.
+- Quality class: exact.
+- Verdict: informational.
+
+## 2026-11-20 - B2 - certified sealed-window termination
+
+- Builds:
+  - delivery: `build/openpda-route-b2.exe`
+    SHA-256 `7BCBD2F9074A086D3A53CBE25CE5F8B259ABE6B6641E9A338A20BCA08907B863`
+    (B2 source, frozen profile `ACEEF94B...`); a second `-Profile` build
+    reproduced this SHA byte-for-byte.
+  - dev screening: `openpda-route-b2-dev.exe`
+    `BD1AEEC86079BBBEC75E0152A7BA54F5F55CA96153B57303879C162EBD264BF1`;
+    matched pre-B2 `-SkipPgo` control `openpda-route-base-dev.exe`
+    `48593FB3AC3966A84BEAC8187BC918B6F8C4C5723CC10EE259D6BC4C849E3D3F`.
+- Change: `certify_sealed` in `field_cpu.cpp` publishes `FieldStats::sealed`
+  from the returned `dist` for both backends.  Criterion: exhausted field, all
+  sources inside the window, no passable target outside it, and no reachable
+  cell on a non-board (artificial) window edge.  Such a reachable set is the
+  entire connected component, so widening cannot add a cell.  Diagonal and via
+  edges are covered (a move leaving the window must start on the crossed edge;
+  a via never changes x/y).  All three escalation ladders stop after a sealed
+  level-0 exhaustion.  New counters `sealed_fields` and
+  `widened_fields_skipped`.
+- Exactness: STM32 signals/GND and Hades signals/GND SHA-256 identical to the
+  delivery; opens unchanged (48->0, 26->1, 160->6, 98->4); STM32 two-phase DRC
+  identical (4 unconnected / 31 violations); Hades full-bench DRC has the same
+  class histogram.  `relaxations` drop only where ladders were skipped:
+  STM32 GND 21,380,510 -> 19,156,654; Hades signals 128,292,163 -> 117,473,996;
+  signals/GND with no sealed work unchanged.  GPU `--gpu --gpu-min-area 100000`
+  gives the same hashes and the same 0/0 and 2/2 sealed/skipped counters.
+- A/B (paired alternating rounds, medians):
+  - Dev tier (`-SkipPgo` both sides, 4 rounds): STM32 GND -5.2% wall / -6.1%
+    field; Hades signals -9.9% wall / -8.6% field; STM32 signals +0.2%;
+    Hades GND +4.0% (zero sealed work, noisy control).
+  - Delivery tier (frozen profile both sides, 8 rounds): STM32 GND -5.2% /
+    -5.8%; Hades signals -8.4% / -8.5%; STM32 signals +0.1%; Hades GND -0.9%.
+  - The two tiers agree on direction and magnitude; this is the first
+    validation of the dev-screening / delivery-gate workflow.
+- Tests: full native suite green under LTO
+  (`build/clang-tests-b2-lto`) and no-LTO diagnostic
+  (`build/clang-tests-b2-diag`); new sealed/non-sealed/caged fixtures;
+  `pytest` 111 passed / 15 skipped; CLI-doc check exit 0.
+- Quality class: exact.
+- Verdict: accepted.  Installed as `build/openpda-route.exe`.
+
+## 2026-11-20 - A2 - via guard planes (exact, rejected, reverted)
+
+- Builds: dev `build/openpda-route-a2-dev.exe`
+  SHA-256 `ADD608B47EE7B2A8149698407543262E01802BCF19147EFEC7AA2A441B1D2F89`;
+  delivery `build/openpda-route-a2.exe`
+  SHA-256 `A718D3BAD33F54A0ABA5E13544FBA0502F96DF9657962B6F6B0354B4EF0C7643`
+  (frozen profile, reproduced byte-for-byte in a second object dir).
+- Change: `Grid` gained `fixed_any[N]` / `conflict_any[N]` guard planes and
+  `guard_version`; `raster.cpp` maintains them in `make_grid`, `build`, `mark`,
+  `block` via `guard_rect`, and `compute_field_cpu` reads them instead of the
+  per-pop `for (l < L)` scan for `any_fixed`/`any_conflict` (the `any_own` scan
+  stays).  Stale planes (router poison/restore or history bumps) are rebuilt
+  into a local buffer when `guard_version != version`.  Raster tests assert the
+  full-plane OR on every mutation path; a forced-stale field test passes.
+- Exactness: all four board SHA-256 and `field_relaxations` identical to the
+  B2 delivery; opens and DRC unchanged; GPU `--gpu --gpu-min-area 100000` gives
+  the same hashes, 0 self-check rejections, same sealed/skipped counters.
+- Delivery-tier A/B (frozen profile both sides, 8 paired rounds, medians):
+  STM32 signals +9.18% wall / +8.77% field; STM32 GND +9.11% / +8.96%;
+  Hades signals +4.74% / +3.75%; Hades GND +2.64% / +0.06%.
+- Dev-tier A/B (`-SkipPgo`, 4 rounds): STM32 +3.02% / +2.10%,
+  Hades signals -2.08%, Hades GND -0.89%.  A single measurement binary with a
+  runtime old/new switch (same function, 6 rounds) shows the real algorithmic
+  effect: L=2 loses 0-3%, L=4 gains 2.4-3.8%; net over four phases about
+  -0.12 s.  The change cannot survive the profile discard.
+- Cause of the regression: editing `compute_field_cpu` makes the frozen PGO
+  profile's function hash mismatch, so clang discards up to ~3.9e10 counts for
+  that function; it runs on static heuristics and LTO moves the non-field
+  `route()` code.  Any A2-like micro-optimization in this function needs a
+  fresh retrain before it can be judged, and the expected net is smaller than
+  the layout noise.
+- Decision: **rejected and reverted**.  Restored `raster.hpp/raster.cpp` from
+  the pre-A2 snapshot and `field_cpu.cpp` from the post-B2 snapshot; removed
+  the guard tests.  The restored tree rebuilds the B2 dev binary
+  (`BD1AEEC8...`) and the B2 delivery (`7BCBD2F9...`) byte-for-byte; the full
+  test suite is green (raster back to 120 checks).
+- Quality class: exact, but the performance gate failed.
+- Verdict: rejected; do not re-apply without a retrain and a delivery-tier win.
+
+## 2026-11-20 - E4-final - retrain on the B2 source (neutral, not installed)
+
+- Build: `build/openpda-route-final-retrain.exe`
+  SHA-256 `929C4E6C4E1AF351BF15F4EDA4D460E8C660A251C456733E23E155C4F0AE3FEF`;
+  profile `build/openpda-final-retrain.profdata`
+  SHA-256 `C0A2E6E4789B1A23AD5E95DA0F808DC37D2F9AB47B9A26AA080BD79F48975A8B`
+  (trained on the B2 source, pinned STM32/Hades, `--threads 1`).
+- Purpose: the installed B2 binary uses the E4 profile trained on the B1
+  source, so `compute_field_cpu`/`route` counts are partly discarded.  A retrain
+  on the exact B2 source removes that mismatch.
+- Paired A/B vs the installed delivery (`7BCBD2F9...`, 4 STM32 rounds /
+  2 Hades rounds, medians): STM32 signals -0.1% wall / +0.9% field, GND -1.8% /
+  -1.8%; Hades signals +0.5% / +1.3%, GND -0.1% / +0.1%.  Boards identical in
+  every round.
+- Decision: **not installed**; the retrain is neutral on the benchmark boards.
+  Keep `7BCBD2F9...` as the delivery.  The B2 profile mismatch is measurable
+  only as noise here; the A2 case showed that a *small* algorithmic change plus
+  a discarded profile can still lose, so future micro-optimizations in
+  `compute_field_cpu` need a retrain before judging, not after.
+- Quality class: exact.
+- Verdict: informational; control retained.
+
+## 2026-11-20 - quality policy - D1-D4 excluded from the campaign
+
+- The owner's red line is "never sacrifice quality for speed".  The D group
+  (D1 GND one-plane field, D2 A*/bidirectional, D3 all-source pipeline,
+  D4 GPU-for-large-fields) changes the search schedule, tie-break/path
+  selection or GPU dispatch.  Even when opens/DRC are equal on the two
+  benchmark boards, the produced board can differ, so these are not part of
+  the exact-only "try all" pass.
+- D2 is explicitly rejected by the owner (A*/bidirectional changes the path
+  tie-break).  D1/D3/D4 are blocked for the same reason and need explicit
+  approval plus a strict quality gate before any future experiment.
+- `PERF_BACKLOG.md` section D and its header now say this.  The active work
+  remains the exact items; a gated change is never accepted as a speed win in
+  this campaign.
+
+## 2026-11-20 - Batch 1 - A7/A5/B4/C7/C8 accepted, B6 rejected
+
+- Final delivery: `build/openpda-route.exe`
+  SHA-256 `F9B5D7EFB2B3DD3BF2712BA30C6FB13D1B8360337E8A7CFBFDC8217A2847920B`;
+  profile `build/openpda-b1.profdata`
+  SHA-256 `8F5F5614E559577BD9D09E64AA205F87040692B1477636A63123344D5E5AF92F`
+  (retrained on the final Batch 1 source, pinned STM32/Hades, `--threads 1`).
+  A second `-Profile` build reproduced `F9B5D7EF...` byte-for-byte.
+- Measurement caveat: the machine was intermittently loaded (MATLAB etc.;
+  idle load 1-29%).  An A/A run showed paired-median spreads of +/-2-6% on
+  Hades; absolute Hades GND drifted from 6.5 s to 8.5 s between windows.  The
+  decisions below rest on effects that reproduce across tiers plus mechanism,
+  never on one noisy number.
+- A7 (single dist fill): **accepted**.  `DistPlane` uninitialised owner plus
+  `compute_field` as the only writer; five redundant call-site fills removed.
+  Exact; dev -0.3% to -2.9% wall, delivery net -0.4% to -2.6%.  Uninitialised
+  contract documented; verified by inspection + board hashes, not MSan.
+- A5 (source bitset): **accepted**.  Per-worker bitset + bbox prefilter, pointer
+  hoisted.  Hades GND -6% to -7% wall / -10% field in the clean window (a
+  loaded window showed -14%, not quoted); other phases neutral/slightly
+  positive.  Four board hashes and relaxations identical.  **The frozen E4
+  profile distorts it (+8-12% on three phases, the A2 effect); only the
+  retrained `openpda-b1.profdata` delivery is valid.**
+- B4 (zero-pass stop): **accepted**.  Guards `relayer_blocker`,
+  `reorder_nets`, `hist_decay`.  The benchmark commands already stop on the
+  same pass (0 saved); with `--stagnant 10` it saves 7 passes with the same
+  board.  Not a wall win.
+- B6 (repair buffer reuse): **rejected/reverted**.  A7 removed the fill; only
+  a sub-ms allocator remained, and a persistent buffer raises RSS by one plane.
+- C7 (pad-flag cache): **accepted, not credited**.  Flags rebuilt in
+  `refresh_clusters`; exact; effect below the floor.
+- C8 (`geom::violations` scratch): **accepted, microbenchmark only**.  -1% per
+  call on STM32, -3% on Hades; exact; no wall credit.
+- Final package A/B vs the previous B2 delivery (4 paired rounds, medians):
+  STM32 signals -0.66% wall / +3.15% field; STM32 GND +1.06% / +2.18%;
+  Hades signals +0.78% / +5.05%; Hades GND -14.21% / -18.65% (slow-window
+  baseline; cleaner A5 runs put it at -6% to -7%).  Net wall about -1.2 s.
+  The signals/GND non-GND deltas are within the measurement noise; the Hades
+  GND win is the substantive change, plus A7's small memory-bandwidth saving.
+- Exactness (delivery): STM32 signals/GND `A62C1C13...` / `11F39963...`,
+  opens 48->0 / 26->1, two-phase DRC 4 unconnected / 31 violations; Hades
+  signals/GND `1DFAB4B4...` / `60C8BE64...`, opens 160->6 / 98->4.
+  `fields`, relaxations, sealed/skipped and wasted counters identical.
+- Tests: full Clang suite green under LTO (`clang-tests-batch1-lto`) and the
+  no-LTO diagnostic (`clang-tests-batch1-diag`); `pytest` green; CLI-doc check
+  green.
+- Quality class: exact.
+- Verdict: accepted.  Delivery switched to `F9B5D7EF...` with profile
+  `8F5F5614...`; do not pair A5 with the old E4 profile.
+
+## 2026-11-20 - Batch 2 - A6 heap pool, A8, C4 accepted; B5 not proven
+
+- Final delivery: `build/openpda-route.exe`
+  SHA-256 `74A7C26664A95B3A698667E2C5C710A1009C40EEB2D076C23C904276A040944F`;
+  profile `build/openpda-b2.profdata`
+  SHA-256 `846D95BB67AA88A75453CF4062CC3FD6C8F51E3C484E872EA609449E8676D602`
+  (retrained on the final Batch 2 source).  A second `-Profile` build
+  reproduced `74A7C266...` byte-for-byte.
+- A6 (heap pool): **accepted (heap half)**.  One `thread_local RadixHeap` per
+  worker, `clear()` resets all 33 buckets/size/last.  A negative-control test
+  with a partial clear fails four tests, so the reset is guarded.  The
+  distance-buffer pool half was **rejected**: exact, but Hades signals peak RSS
+  163 -> 267 MB (+63%) with no wall win; reverted.  Heap-only RSS is neutral.
+- A8 (seal-certificate coordinates): **accepted, work removed, not credited
+  alone.**  The per-target `% N`, `% W`, `/ W` were in `certify_sealed`, which
+  runs on every field; it now uses the proven `FastDiv` pair and skips the
+  split when the window covers the board (level-2 and all GND/plane fields).
+  Seed set/order unchanged; four board hashes identical.  Single-item wall is
+  inside the machine noise.
+- B5 (cycles inner loop): **rejected, not proven.**  Measured ceiling 0.043 s
+  setup per Hades-signals cycle (~0.6%); the rest is real routing.  An inner
+  loop would need a provably identical reset of grid/hist/version, zone_grid,
+  regions, styles, ItemIndex, clusters/pad flags, fanout, proven,
+  rip_count/rip_forbidden, poison, best_items/best_score and the deadline
+  rebasing plus the parent/nested gates.  Recursion kept.
+- C4 (deferred incumbent): **accepted.**  `score_items` covers everything but
+  open; mid-pass records only `best_score.open` (from `open_total()`, not
+  `now_open`) and `best_items`, and `incumbent_beats` materialises the deferred
+  part from `best_items` only on an open tie.  Probe: 48/24/154/92 mid-pass
+  records -> 2/1/2/1 materialisations; 38-41 ms of Hades violations sweeps
+  removed per phase.  New `test_incumbent_score_order` pins the split and
+  comparator.
+- Package A/B vs the Batch 1 delivery `F9B5D7EF...` (6 paired rounds, boards
+  identical every round):
+  STM32 signals -3.28% wall, STM32 GND -2.86%, Hades signals -3.12%,
+  Hades GND -5.27%; net about -0.63 s over the four phases, every phase
+  better.  `field_seconds` -2.2% to -6.1% on the GND phases.
+- Exactness: four board hashes, opens, `fields`, `field_relaxations`,
+  `precomputed_fields`, `wasted_fields`, `sealed_fields`,
+  `widened_fields_skipped` identical; STM32 DRC 4/31 identical; Hades control
+  11 unconnected with the same class set.
+- Tests: full Clang suite green under LTO (`clang-tests-batch2-lto`) and the
+  no-LTO diagnostic (`clang-tests-batch2-diag`); `pytest` exit 0; CLI-doc
+  check exit 0.
+- Quality class: exact.
+- Verdict: accepted.  Install the candidate with `openpda-b2.profdata`; do not
+  pair it with the older profiles.
+
+## 2026-11-20 - Batch 3 - C3/C6 and C2 append accepted; C2 dense/C5 rejected
+
+- Final delivery: `build/openpda-route.exe`
+  SHA-256 `32E88C8C63C488FCF983CFAC28FF115096499D034B479ABC13A5FF26985C6B84`;
+  profile `build/openpda-b3.profdata`
+  SHA-256 `2ECC0F930F1D71758A6F182F325854E5CA19EFA4AEA8BA2AE11F05E0FF994781`.
+  A second `-Profile` build reproduced `32E88C8C...` byte-for-byte.
+- C2 (ItemIndex): **dense bucket rejected, append-only path accepted.**  The
+  dense rectangle is 4.6-12x faster at index build but slower overall
+  (Hades GND +1.3% reproducibly); its footprint/clear costs more than the saved
+  hash work.  The append path is kept because C3 needs it: removing append
+  costs +6.1% on Hades GND.  The old sparse index is the independent reference
+  in `item_index_self_check` (400 random boxes, append, rebuild).
+- C3 (cells_of_item cache): **accepted.**  `ItemIndex` owns a per-item cell
+  vector, cleared on full build, extended by append, grid-signature guarded;
+  12 serial call sites use it; precompute workers keep the direct scan.  Test
+  compares every cached list byte-for-byte/in order.  Dev Hades GND -12.34%
+  wall (0.94 s of cell scans removed); all four phases improve.
+- C5 (band rebuild): **rejected, exact and proven but no win.**  Support-reach
+  + dirty rows, 8 sequential rips on rectangle/concave outlines compared all
+  five planes byte-for-byte to a full rebuild (300 checks).  Hades GND: 5
+  calls / 459 rows / 11.5 ms, ~20 ms saved (0.3%); the permanent dirty-row
+  correctness surface is not worth it.  Reverted.
+- C6 (pad guard base): **accepted.**  Pad-only base copy + pad-geometry hash;
+  per build copy + paint non-pad items.  `test_guard_base` compares planes
+  byte-for-byte to the old full paint on fresh/append/rip cases.  Guard-paint
+  probe: Hades signals 26.6 -> 9.55 ms, GND 81.9 -> 13.66 ms; all four phases
+  improve; peak RSS +5.8 MB (99.3 -> 105.1 MB), far below the A6 rejection.
+- Package A/B vs the Batch 2 delivery `74A7C266...` (4 paired rounds, boards
+  identical every round): STM32 signals -1.29%, STM32 GND -5.31%, Hades
+  signals -2.07%, Hades GND -12.88%; net about -0.90 s over four phases.
+- Exactness: four board hashes, opens and all counters identical; STM32 DRC
+  4/31 identical; Hades control 11 unconnected with the same class set.
+  Hades violation totals are refill-dependent (two DRC runs of one board:
+  241 vs 297), so only the class set/unconnected count is a gate.
+- Tests: full Clang suite green under LTO and no-LTO diagnostic
+  (`clang-tests-b3-final2-{lto,diag}`): geom 81, kicad 97, raster 150,
+  field_gpu PASS, select 17, planner 21, router all, region 23; `pytest`
+  126 tests, 0 failures, 15 skipped; CLI-doc check green.
+- Residual contracts: C3 cache is serial-only (documented); C2 `update()`
+  assumes the first `count_` items are unchanged and only appends (four audited
+  sites; shorter lists fall back to a full rebuild); C6 assumes pads are
+  immutable (true by construction; rippable via holes are repainted).
+- Quality class: exact.
+- Verdict: accepted.  Install with `openpda-b3.profdata`.
+
+## 2026-11-20 - A3 - packed 32-bit cell record (accepted)
+
+- Final delivery: `build/openpda-route.exe`
+  SHA-256 `93CA053993AC58CB207A4FFD3A515E30657EBCD53D036CD0FD95AE90A2C7F704`;
+  profile `build/openpda-a3-retrain.profdata`
+  SHA-256 `6A43837F5C6549B875D796650DF031D2E55461D3536FAB24B9E48EFC07323AFD`.
+  A second `-Profile` build reproduced `93CA0539...` byte-for-byte.
+- Layout: `Grid` stores `L*N` u32 cells (`occ` 0-7, `fixed` 8-15, `hist`
+  16-31).  `cell_word_occ/fixed/hist`, `pack_cell`, `with_cell_*`,
+  `Grid::cell_*`/`set_cell_*`; `CellLane`/`CellLaneRef` keep the old
+  `grid.occ[i]` syntax for tests and `planner.cpp`.  `GridData` holds the
+  storage and the copy/move rebinds the views.  All raster/field/router/
+  poison/hist sites converted.  GPU kernel unchanged: packed cells are
+  unpacked into the existing raw image on upload; the E0 cache proof uses a
+  packed host shadow (one 4-byte/cell memcmp plus the via memoirs).
+- Exactness: four board SHA-256, opens and every counter identical; STM32 DRC
+  4/31 identical; GPU `--gpu --gpu-min-area 100000` same hashes,
+  `backend=gpu-delta`, no self-check rejection.
+- A/B (both sides retrained in-session, 8 paired rounds):
+  STM32 signals -2.75%, STM32 GND -5.65%, Hades signals -4.87%,
+  Hades GND -3.08%; net -0.47 s; field -1.9% to -6.5%.  A/A control (same
+  binary retrained twice) 0.2-1.4%, so the win is 3-6x layout noise.
+  Peak RSS +4% on STM32 signals, <=1.3% elsewhere.
+- Premise correction: the old three planes were already 1+1+2 = 4 bytes/cell,
+  so A3 does not shrink the footprint; the win is fewer random streams (the
+  L-layer via scan drops from 2L to L loads), and the 10-20% expectation was
+  too high.
+- Tests: new `test_packed_cell_lanes` (word round-trip, lane independence,
+  three-plane shadow after make_grid/build/mark/block/poison/hist decay, copy
+  independence) and `test_packed_field_matches_three_plane` (12 field
+  configurations vs an independent three-plane Dijkstra, plus a windowed
+  field).  Full suite green under LTO and no-LTO: geom 81, kicad 97, raster
+  186, field_gpu PASS (306-case matrix), select 17, planner 21, router all,
+  region 23; pytest exit 0; CLI-doc check exit 0.
+- Quality class: exact.
+- Verdict: accepted.  Install with `openpda-a3-retrain.profdata`.
+
+## 2026-11-20 - A4 - window-local distance buffer (exact, rejected, reverted)
+
+- Candidate: `build/openpda-route-a4-dev.exe` `4AF7F3FB...` (dev);
+  no delivery/retrain was built because the dev gate failed on all phases.
+- Design: public `FieldWindow`/`DistView` with one indexing formula for plane
+  and window layouts, one-cell `kDistInf` border, outside-window reads return
+  `kDistInf`; field CPU/GPU host copy, trace-backs, source scans,
+  `field_is_sound`, `certify_sealed` and every router `DistPlane` converted.
+- Exactness: four board SHA-256 and every counter identical; GPU parity on 28
+  window-local cases plus the 306-case matrix, 0 rejections.  New tests were
+  written and reverted with the change.
+- Dev A/B (both `-SkipPgo`, paired, medians): STM32 signals +5.85%, GND +4.80%,
+  Hades signals +4.15%, GND +2.87% wall; `--threads 1` +2.5%...+6.2%.
+  A/A control -0.10%...+0.31%, so the regression is 8-20x noise.
+- Why: the level-0 window is 62-89% of the plane on these boards (the union of
+  source and all target clusters), so only 11-38% of the fill traffic is
+  removable, at most ~193 ms of 12.28 s field time (~1.4% of wall).  The
+  per-pop window->storage mapping (two imuls plus coordinate subs on
+  100-180M pops) costs more.  GND phases isolate it: 84-89% windows,
+  `field_seconds` +4-5%.
+- The exact implementation did cut peak RSS 33-49% on the signals phases
+  (STM32 119->60 MB, Hades 192->128 MB); it is the verified mechanism for E2's
+  memory goal, but not a speed win.
+- Revert: pristine tree rebuilds the A3 dev binary `79A9422D...` and the
+  delivery `93CA0539...` byte-for-byte; full suite green.  Delivery and
+  profile untouched.
+- Quality class: exact.
+- Verdict: rejected; do not retrain for it (1.4% ceiling is below layout noise).
+
+## 2026-11-20 - Batch 6 - E2 not applicable, E3/E4 outlining rejected
+
+- E2 (memory ring): **not applicable on the two benchmarks.**  Peak RSS via
+  `measure_peak.ps1` (100 ms `PeakWorkingSet64` samples, router process only):
+  STM32 signals 123.7 MB, STM32 GND 28.5 MB, Hades signals 164.6 MB, Hades GND
+  106.0 MB, against a 256 MB budget (64% max, 91 MB margin).  No code change.
+  `--batch 28` on Hades signals peaks at 493 MB, but the cap bounds workers,
+  not the result planes kept for the serial consumer; a schedule-preserving
+  ring cannot shrink that.
+- E3 (persistent pool): **rejected, reverted.**  A `WorkerPool` with the same
+  work-claim counters/partition is exact, but the removable work is 1,851
+  create+join helpers = ~34 ms over all four phases (0.28% wall); dev paired
+  A/B net -0.29% with per-phase +/-2.6%, below A/A noise.  Adds process-wide
+  pool lifetime and +4.2 MB RSS.  Reverted; tree rebuilds the delivery
+  byte-for-byte.
+- E4 outlining: **rejected, reverted.**  The four never-executed stages
+  (plan/pack/window/LNS, 923 lines) were moved into immediately-invoked
+  `noinline, cold` closures.  Exact on all four boards (only `plan.seconds`
+  differs at 1e-7 s), but the isolated retrained A/B gives STM32 signals
+  +1.66% against a -1.59% Hades GND; the "both boards improve" gate fails.
+  A real extraction into named functions (the blocks capture ~20 locals and
+  lambdas) is the large refactor the item excludes and was not attempted.
+- Final tree: delivery source again; `-SkipPgo` rebuilds `79A9422D...`, the
+  frozen-A3-profile rebuild reproduces `93CA0539...` byte-for-byte.  Full
+  suite green (geom 81, kicad 97, raster 186, field_gpu PASS, select 17,
+  planner 21, router all, region 23); pytest exit 0; CLI-doc check exit 0.
+- Quality class: exact (for the rejected candidates too).
+- Verdict: E2 not applicable; E3/E4 outlining rejected.
+
+## 2026-11-20 - campaign close - exact-only optimization pass
+
+- Delivery: `build/openpda-route.exe`
+  SHA-256 `93CA053993AC58CB207A4FFD3A515E30657EBCD53D036CD0FD95AE90A2C7F704`,
+  profile `build/openpda-a3-retrain.profdata`
+  SHA-256 `6A43837F5C6549B875D796650DF031D2E55461D3536FAB24B9E48EFC07323AFD`.
+- Accepted (exact, measured): E0 GPU parity, E1 instrumentation, A1 fast
+  division, B1 wasted-field skip, E4 retrained PGO, B2 sealed windows, A7 single
+  dist fill, A5 source bitset, B4 zero-pass stop, A6 heap pool, A8 seal
+  coordinates, C4 deferred incumbent, C3 cell cache, C6 pad guard base, A3
+  packed cells, C2 append path, C1 index (exact, no wall win), C7/C8 cleanup
+  (not credited).
+- Rejected/reverted (exact but no win or not proven): A2 (delivery regression),
+  A4 (2.5-5.9% slower; 1.4% ceiling), B5 (not proven), B6 (RSS), C2 dense
+  bucket, C5 band rebuild (0.3%), E3 pool (0.28% ceiling), E4 outlining
+  (STM32 regression).  E2 not applicable (RSS 28.5-164.6 MB vs 256 MB).
+- Excluded by the quality red line: B3 (non-exact without a stronger
+  certificate), D1-D4 (schedule/tie-break/GPU dispatch changes).
+- Cumulative single-run vs the P0 entry (different windows, not a controlled
+  A/B): STM32 signals 0.55 -> 0.45 s, STM32 GND 1.04 -> 0.64 s, Hades signals
+  8.9 -> 5.13 s, Hades GND 6.4 -> 5.00 s, approximately -18% / -38% / -42% /
+  -22%.  The controlled evidence is the chain of paired two-tier A/Bs in the
+  entries above; all four board SHA-256 remain exactly the P0 hashes.
+
+## 2026-11-20 - repository cleanup and bug audit
+
+- Removed the accumulated native toolchain scratch: every `build_*`
+  object directory, the one-off `build` binaries/objects/patch scripts,
+  anonymous probes, generated profraw files, retired GCC/CMake files
+  (`build.ps1`, `CMakeLists.txt`, `GCC_AVX_STACK_BUG.md`,
+  `CXX26.md`, `gcc-issue/`, `cxx26_probe/`) and the old Ansys Q3D/SI-PDN
+  experiment outputs.  The build scripts, the two pinned benchmark fixtures and
+  the sources/docs are kept; `build/` now holds only the delivery, the
+  frozen profile, the P0 backup and the five durable build/tooling scripts.
+- `.gitignore` fixed: the Python `build/` rule was matching `build/` and
+  hiding the build scripts.  It is now anchored (`/build/`), and the native
+  output rules unignore `build_llvm.ps1`, `build_tests_llvm.ps1`,
+  `build_cubin.bat`, `sync_cubin.py` and `embed_cubin.py` while ignoring every
+  binary/object/profile and `build_*/` directory.
+- Bug fix: `ItemIndex::append` reported success for a same-size span at a
+  different address, which could keep the old cell/bucket cache after a
+  `swap`/copy.  It now refuses that unprovable case so `update()` rebuilds;
+  a self-check block covers it.  Removed the dead `box_area` parameter/field,
+  the unused `compute_job_field` options parameter, an unused `Rules` in the
+  self-check, and the shadowing local names in the hole check and pack stage.
+- Delivery retrained on the cleaned source: `build/openpda-route.exe`
+  SHA-256 `88924DCA5A4EC6A3F7173117F2C7B4F5AD83B66CD42EC81D7F77BFF7AF308628`;
+  profile `profiles/openpda-clean.profdata`
+  SHA-256 `38880242AF97F7B748EFD632C034EA24E9895EA28B3989519C1787463551F25C`.
+  A second `-Profile` build reproduced `88924DCA...` byte-for-byte.
+- Exactness: all four board SHA-256 unchanged (`A62C1C13...`, `11F39963...`,
+  `1DFAB4B4...`, `60C8BE64...`), opens 48->0 / 26->1 / 160->6 / 98->4, STM32
+  DRC 4/31.  Tests: full Clang suite green under LTO and no-LTO; pytest and the
+  CLI-doc check green.
+- Performance: 3 paired rounds of the retrained delivery vs the previous
+  `93CA0539...` delivery: STM32 signals -1.07%, STM32 GND +0.78%, Hades phases
+  unchanged in the bench parser resolution.  Within noise; no board change.
+
+## 2026-11-20 - audit retrain - layer-cell overflow guard
+
+- Follow-up to the cleanup retrain `88924DCA...`: `make_grid` checked only
+  `W*H <= INT_MAX`, while every field index is an `int` and the hot routines use
+  `plane = L*N`.  A thick stack on a board with `W*H` just under `INT_MAX` would
+  overflow `plane` before the allocation.  The guard now rejects
+  `L*N > INT_MAX`; `test_grid_shape` covers an N~269 M, L=8 board that must
+  throw before allocating.
+- Final delivery: `build/openpda-route.exe`
+  SHA-256 `FB6C22BD099E8CA1C796EA69E25F6D078124BCCA935C3DDBF02ECE45A18B704C`;
+  frozen profile `profiles/openpda-clean.profdata`
+  SHA-256 `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`
+  (versioned under `profiles/`, not in the ignored build directory).
+  Source hash `27218591FB90E79F47ED05C50845B065F77627F4655398D5958F9248FAD0C68E`;
+  a second `-Profile` build reproduced `FB6C22BD...` byte-for-byte.
+- Exactness: four board hashes unchanged, opens 48->0 / 26->1 / 160->6 / 98->4,
+  STM32 DRC 4/31.  Full Clang suite green under LTO and no-LTO; pytest and the
+  CLI-doc check green.
+- Performance: the guard is not taken on either benchmark; the retrain is the
+  only layout change.  STM32 signals/GND stayed within the A/A band.
+
+## 2026-11-20 - split from OpenPDA into an independent project
+
+- The router tree was moved from `OpenPDA/native/` to the sibling
+  `OpenPDA-Router/` project.  Sources are now `src/` + `include/`, tests (and the
+  pinned STM32/Hades fixtures) are under `tests/`, benchmark drivers under
+  `bench/`, and the durable build/tooling scripts under `build/`.
+- Paths in the build/bench scripts and docs were rewritten for the project root
+  (`parents[1]`, no `native/` prefix).  The only optional cross-project
+  consumer is OpenPDA's `pcb_pipeline`; the Python router and its integration
+  benchmarks stay in OpenPDA.
+- New delivery: `build/openpda-route.exe` SHA-256
+  `DF5EC1D46B743D3E543915CA63BB56A8A186BB56FCB95178399C6CA6EE23C2E6`;
+  same frozen profile `profiles/openpda-clean.profdata`
+  SHA-256 `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`.
+  A second build from this checkout reproduced `DF5EC1D4...` byte-for-byte.
+  The SHA differs from the pre-split `FB6C22BD...` because the compiler embeds
+  the source path; the source bytes and profile are unchanged.
+- Exactness after the move: STM32 signals/GND `A62C1C13...` / `11F39963...`,
+  Hades signals/GND `1DFAB4B4...` / `60C8BE64...`; opens 48->0 / 26->1 /
+  160->6 / 98->4; STM32 DRC 4/31.  Full native suite green (LTO and no-LTO).
