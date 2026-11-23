@@ -21,11 +21,11 @@
 - Hartmann, Schäffter & Schulz, *TCS* 203(1):31–49 (1998)：switchbox 两终端多项式、
   三终端 NP-complete —— 难度来自“路径 vs Steiner 树”的跳跃。
   https://web.mit.edu/schulz/www/epapers/hss-tcs-1998.pdf
-- Naclerio et al., *The Via Minimization Problem is NP-Complete*, TR-87-42 (1987)；
-  Chang & Du, *IEEE Trans. Computers* 37(5) (1988)：约束过孔最小化 2 层 NP-hard，
+- Naclerio, Masuda & Nakajima, *The Via Minimization Problem is NP-Complete*, TR-87-42 (1987) / *IEEE Trans. Computers* 38(11):1604–1608 (1989)；
+  Chang & Du, *Layer Assignment Problem for Three-Layer Routing*, *IEEE Trans. Computers* 37(5):625–632 (1988)：约束过孔最小化 2 层 NP-hard，
   3 层 CVM NP-hard；无四路分叉的 2 层 CVM 是多项式（平面 max-cut）。
   https://drum.lib.umd.edu/items/28992c46-bae6-47fa-8d53-602d4b5c75ca
-- Saad et al., Lehigh ISE TR 08T-004 (2008)：带层容量的全局布线包含 unsplittable
+- Saad, Vannelli, Zhang & Terlaky, *A Global Routing Algorithm in Multilayer IC*, Lehigh ISE TR 08T-004 (2008)：带层容量的全局布线包含 unsplittable
   multicommodity flow，因此 NP-hard —— 我们的“网格+容量+每网单路径”恰是这个核。
   https://engineering.lehigh.edu/sites/engineering.lehigh.edu/files/_DEPARTMENTS/ise/pdf/tech-papers/08/08t_004.pdf
 - Lengauer, *Combinatorial Algorithms for IC Layout* (1990) ch.5–6；Sherwani (1999) ch.8：
@@ -60,7 +60,7 @@
 - Dai, Dayan & Staepelaere, DAC'91（SURF 橡皮筋）；Dayan 博士论文 (UCSC 1997)：
   Delaunay 约束下的弹性路径，增量、任意角，**无最优性/完备性保证**。
   https://tr.soe.ucsc.edu/sites/default/files/technical-reports/UCSC-CRL-93-04.pdf
-- Yan & Wong, ICCAD'08（BSG-Route）；Kong, Yan & Wong, DAC'09（总线规划）：
+- Yan & Wong, ICCAD'08:499–505（*BSG-Route: A Length-Matching Router for General Topology*）；Kong, Yan & Wong, DAC'09:326–331（*Automatic Bus Planner for Dense PCBs*）：
   先做平面拓扑分配再几何实现，可布性由拓扑构造保证，但拓扑选择本身是启发式。
   https://www.jstage.jst.go.jp/article/ipsjtsldm/5/0/5_0_14/_pdf
 
@@ -84,12 +84,12 @@
 
 - Burstein & Pelavin, *IEEE TCAD* 2:223 (1983)；Xu & Chu, ICCAD'11（MGR）：
   层次化划分 + 2×2 switchbox，常数级加速，**无最坏界**。
-- Cho & Pan, DAC'06 / TODAES'09（BoxRouter 2.0）：box expansion + 局部 ILP + 自适应
+- Cho, Lu, Yuan & Pan, ICCAD'07 / TODAES 14(2):32 (2009)（*BoxRouter 2.0: A Hybrid and Robust Global Router with Layer Assignment for Routability*）：box expansion + 局部 ILP + 自适应
   maze + **ILP 层分配**，并指出多数学术路由器“缺少层分配”。
   https://www.cerc.utexas.edu/utda/publications/a32-cho.pdf
 - McMurchie & Ebeling, FPGA'95（PathFinder）；Roy & Markov, ICCAD'07 / TCAD 27(6)
   (2008)：协商拥塞 = 对偶上升；只保证分数最优。
-- Zha & Li, FPGA'22；FCCM'25 *Guaranteed yet hard to find*：PathFinder 的拥塞系数
+- Zha & Li, FPGA'22:24–34（*Revisiting PathFinder Routing Algorithm*）；Shrivastava, Nikolić, Tanaka, Ravishankar, Gaitonde & Stojilović, FCCM'25:143–151（*Guaranteed Yet Hard to Find: Uncovering FPGA Routing Convergence Paradox*）：PathFinder 的拥塞系数
   更新 ill-defined，顺序敏感（质量差异可达 ~96%），且**存在可行解却收敛失败**的实例。
   http://www.shashwatshrivastava.com/documents/FCCM25_Guaranteed_Yet_Hard_to_Find.pdf
 - Karp et al., *Algorithmica* 2:113 (1987)：规则 pin 阵列上 L/Z 单折布线在最坏情况下
@@ -114,9 +114,9 @@
 
 ## 7. 2020–2026 的不同全局公式
 
-- Haas, arXiv:2610.35601 (2026)：CP-SAT 同时决定每条 lane 的交叉位置/顺序/换层，
+- Haas, arXiv:2610.35601 (2026)（*Whole-Route Planning of a Memory Bus Between Two BGAs: An Exact Model of Crossings and Layer Changes, Negotiated to DRC-Clean Copper*）：CP-SAT 同时决定每条 lane 的交叉位置/顺序/换层，
   LP 放几何，网格路由器吸附成 DRC-clean 铜；51 网总线、313 crossings 30 s 证最优，
-  18–290 s/实例；Freerouting 在该基准 0/10。**[未核实-预印本]**
+  18–290 s/实例；Freerouting 在该基准 0/10。
   https://arxiv.org/pdf/2610.35601
 - InstantGR (ICCAD'24 / TCAD'26)、FastGR (TCAD'23)、HeLEM-GR (ICCAD'24)：同一公式的
   GPU/并行化，2–2.5× 运行时间，不改变可布性。
