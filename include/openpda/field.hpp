@@ -116,6 +116,17 @@ struct FieldStats {
 [[nodiscard]] bool source_component_excludes_targets(
     const FieldSpec& spec, std::span<const std::int32_t> targets);
 
+struct UnreachableWindow {
+  std::uint64_t settled;
+  bool terminals_inside;  ///< All sources and all passable targets are inside the window.
+  bool touches_edge;      ///< The reached set touches an artificial edge when terminals_inside.
+};
+
+/// Certify a failed CPU source pick without producing a numeric distance
+/// plane. A missing certificate requires the ordinary weighted search.
+[[nodiscard]] std::optional<UnreachableWindow> count_unreachable_window(
+    const FieldSpec& spec, std::span<const std::int32_t> targets);
+
 /// For a final repair that consumes only the failure verdict and field-work
 /// count. Returns the exact number of finite target-reachable cells when
 /// sources are disjoint and every counted cell has a finite-cost witness.

@@ -36,6 +36,11 @@ and directional fallbacks. A dense set of coincident rails exercises the
 prune graph's incidence budget. Raster tests compare cached borders with
 a direct paint after changing the track width, via diameter and outline.
 
+Third-round regressions compare clipped, one-cell, edge-touching and sealed
+window certificates with the numeric field, including outside and blocked
+targets. A large initial zero-distance group checks every tentative distance
+for via costs 0, 1, 255 and 256.
+
 ## Suites
 
 | file | covers |

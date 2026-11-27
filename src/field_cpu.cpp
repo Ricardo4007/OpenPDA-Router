@@ -45,6 +45,7 @@ using Clock = std::chrono::steady_clock;
 class RadixHeap {
  public:
   [[nodiscard]] bool empty() const { return near_count_ == 0 && far_mask_ == 0; }
+  [[nodiscard]] std::size_t seed_count() const { return near_[0].size(); }
 
   void push(std::uint32_t key, std::int32_t cell) {
     const auto difference = key ^ last_;
@@ -59,13 +60,25 @@ class RadixHeap {
   }
 
   std::pair<std::uint32_t, std::int32_t> pop() {
-    if (near_count_ == 0) refill();
-    while (near_[last_ & kSlotMask].empty()) ++last_;
-    auto& stack = near_[last_ & kSlotMask];
+    const auto key = minimum_key();
+    auto& stack = near_[key & kSlotMask];
     const auto cell = stack.back();
     stack.pop_back();
     --near_count_;
-    return {last_, cell};
+    return {key, cell};
+  }
+
+  // The caller offers only strictly positive steps. Pushing future keys
+  // cannot modify this stack, even when their low eight bits coincide.
+  template <class Visit>
+  bool drain_minimum(std::uint32_t limit, Visit visit) {
+    const auto key = minimum_key();
+    if (key > limit) return false;
+    auto& stack = near_[key & kSlotMask];
+    visit(key, std::span<const std::int32_t>(stack));
+    near_count_ -= stack.size();
+    stack.clear();
+    return true;
   }
 
   void clear() {
@@ -77,6 +90,12 @@ class RadixHeap {
   }
 
  private:
+  std::uint32_t minimum_key() {
+    if (near_count_ == 0) refill();
+    while (near_[last_ & kSlotMask].empty()) ++last_;
+    return last_;
+  }
+
   [[clang::noinline]] void refill() {
     const unsigned bucket = std::countr_zero(far_mask_);
     auto& entries = far_[bucket];
@@ -372,13 +391,13 @@ struct SealVerdict {
 
 }  // namespace
 
-bool source_component_excludes_targets(const FieldSpec& spec,
-                                       std::span<const std::int32_t> targets) {
+static bool source_component_excludes_targets(const FieldSpec& spec,
+                                              std::span<const std::int32_t> targets,
+                                              std::size_t limit) {
   // A route in the weighted field is also a walk in this undirected
   // supergraph. Ignore direction, window and via-site masks so a certificate
   // remains conservative. A capped walk gives no answer.
   const Grid& grid = *spec.grid;
-  constexpr std::size_t limit = 4096;
   std::unordered_set<int> visited;
   std::vector<int> queue;
   auto visit = [&](int cell) {
@@ -413,39 +432,61 @@ bool source_component_excludes_targets(const FieldSpec& spec,
                       [&](int t) { return visited.contains(t); });
 }
 
-// For an exhausted field the caller observes only the reachability verdict and
-// the number of finite distances. Count reachable cells by a horizontal-run
-// BFS. Every cell in shell h has a path of at most 15 + 16*h original edges.
-std::optional<std::uint64_t> count_unreachable_repair_field(
-    const FieldSpec& spec, std::span<const std::int32_t> targets) {
+bool source_component_excludes_targets(const FieldSpec& spec,
+                                      std::span<const std::int32_t> targets) {
+  return source_component_excludes_targets(spec, targets, 4096);
+}
+
+// Count the actual target-reachable cells in the selected window. Every
+// cell in shell h has a path of at most 15 + 16*h original edges.
+static std::optional<UnreachableWindow> prove_unreachable_window(
+    const FieldSpec& spec, std::span<const std::int32_t> targets, std::size_t source_limit) {
   const Grid& grid = *spec.grid;
-  if (spec.sources.empty() || spec.window.valid() || spec.diagnostics || spec.allow || spec.via_allow ||
+  if (spec.sources.empty() || spec.diagnostics || spec.allow || spec.via_allow ||
       spec.layer_costs != kUnitLayerCosts || grid.L < 2 || grid.L > 4 ||
       !std::ranges::all_of(spec.layer_dirs, [](auto m) { return m == kAllDirections; }))
     return std::nullopt;
   constexpr int width_bits = 16;
   constexpr std::size_t max_words = 700'000;
-  const auto stride64 = (static_cast<std::uint64_t>(grid.W) + width_bits - 1) / width_bits + 2;
-  const auto layer_words64 = (static_cast<std::uint64_t>(grid.H) + 2) * stride64;
+  const auto window = field_window(grid, spec);
+  const int width = window.x1 - window.x0 + 1, height = window.y1 - window.y0 + 1;
+  const auto stride64 = (static_cast<std::uint64_t>(width) + width_bits - 1) / width_bits + 2;
+  const auto layer_words64 = (static_cast<std::uint64_t>(height) + 2) * stride64;
   if (layer_words64 * grid.L > max_words) return std::nullopt;
   // Most repairs have a route. Run the cheaper source-side exclusion test
   // before allocating the target-side support planes.
-  if (!source_component_excludes_targets(spec, targets)) return std::nullopt;
+  if (!source_component_excludes_targets(spec, targets, source_limit)) return std::nullopt;
   const int stride = static_cast<int>(stride64), layer_words = static_cast<int>(layer_words64);
   const int word_count = layer_words * grid.L;
   using Word = std::uint16_t;
   constexpr unsigned low_bit = 1u, high_bit = 1u << (width_bits - 1);
   struct Event { int word; Word cells; };
+  // Several batch workers can ask for a proof on the same grid. Refuse the
+  // optional storage before allocating any of its planes or event lists.
+  static std::atomic<std::size_t> reserved_bytes{0};
+  constexpr std::size_t budget = 32u << 20;
+  const std::size_t bytes = word_count * (3 * sizeof(Word) + sizeof(int) + sizeof(Event)) +
+                            layer_words * sizeof(Word);
+  if (bytes > budget) return std::nullopt;
+  if (reserved_bytes.fetch_add(bytes, std::memory_order_relaxed) > budget - bytes) {
+    reserved_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    return std::nullopt;
+  }
+  struct Reservation {
+    std::size_t bytes;
+    ~Reservation() { reserved_bytes.fetch_sub(bytes, std::memory_order_relaxed); }
+  } reservation{bytes};
   std::vector<Word> allowed(word_count), via(layer_words), seen(word_count), pending(word_count);
   std::vector<int> next;
   std::vector<Event> current;
   next.reserve(word_count);
   current.reserve(word_count);
   std::uint64_t max_entry = 0;
-  for (int y = 0; y < grid.H; ++y) {
-    for (int start = 0, block = (y + 1) * stride + 1; start < grid.W; start += width_bits, ++block) {
+  for (int y = window.y0; y <= window.y1; ++y) {
+    int block = (y - window.y0 + 1) * stride + 1;
+    for (int start = window.x0; start <= window.x1; start += width_bits, ++block) {
       Word permitted[4]{}, via_cells = 0;
-      const int end = std::min(width_bits, grid.W - start);
+      const int end = std::min(width_bits, window.x1 - start + 1);
       for (int dx = 0; dx < end; ++dx) {
         const Word bit = static_cast<Word>(1u << dx);
         const int rem = y * grid.W + start + dx;
@@ -476,8 +517,11 @@ std::optional<std::uint64_t> count_unreachable_repair_field(
   const auto location = [&](int cell) {
     const int layer = cell / grid.N, rem = cell - layer * grid.N;
     const int y = rem / grid.W, x = rem - y * grid.W;
-    return std::pair{layer * layer_words + (y + 1) * stride + 1 + x / width_bits,
-                     static_cast<Word>(1u << (x % width_bits))};
+    if (x < window.x0 || x > window.x1 || y < window.y0 || y > window.y1)
+      return std::pair{-1, Word{0}};
+    const int offset = x - window.x0;
+    return std::pair{layer * layer_words + (y - window.y0 + 1) * stride + 1 + offset / width_bits,
+                     static_cast<Word>(1u << (offset % width_bits))};
   };
   std::uint64_t reached = 0;
   const auto offer = [&](int word, unsigned seed) {
@@ -505,10 +549,12 @@ std::optional<std::uint64_t> count_unreachable_repair_field(
     seen[word] |= fresh;
     reached += std::popcount(static_cast<unsigned>(fresh));
   };
+  bool terminals_inside = true;
   for (int t : targets) {
     if (t < 0 || static_cast<std::size_t>(t) >= grid.cells.size()) continue;
     const auto [word, bit] = location(t);
-    offer(word, bit);
+    if (word >= 0) offer(word, bit);
+    else if (passable(grid, spec, t, t / grid.N)) terminals_inside = false;
   }
   const auto max_cost = max_entry + std::max(kCostDiagonal, spec.allow_via ? spec.via_cost : 0u);
   // A witness below the sentinel for every visited cell proves the exact
@@ -543,11 +589,48 @@ std::optional<std::uint64_t> count_unreachable_repair_field(
   }
   // Also independently establish source disjointness before publishing.
   for (int s : spec.sources) {
-    if (s < 0 || static_cast<std::size_t>(s) >= grid.cells.size()) continue;
+    if (s < 0 || static_cast<std::size_t>(s) >= grid.cells.size()) {
+      terminals_inside = false;
+      continue;
+    }
     const auto [word, bit] = location(s);
-    if (seen[word] & bit) return std::nullopt;
+    if (word < 0) terminals_inside = false;
+    else if (seen[word] & bit) return std::nullopt;
   }
-  return reached;
+  const auto reached_cell = [&](int layer, int x, int y) {
+    const auto [word, bit] = location(grid.idx(layer, x, y));
+    return (seen[word] & bit) != 0;
+  };
+  bool touches_edge = false;
+  const bool left = window.x0 > 0, right = window.x1 < grid.W - 1;
+  const bool top = window.y0 > 0, bottom = window.y1 < grid.H - 1;
+  for (int layer = 0; terminals_inside && !touches_edge && layer < grid.L; ++layer) {
+    if (left || right)
+      for (int y = window.y0; !touches_edge && y <= window.y1; ++y)
+        touches_edge = (left && reached_cell(layer, window.x0, y)) ||
+                       (right && reached_cell(layer, window.x1, y));
+    if (top || bottom)
+      for (int x = window.x0; !touches_edge && x <= window.x1; ++x)
+        touches_edge = (top && reached_cell(layer, x, window.y0)) ||
+                       (bottom && reached_cell(layer, x, window.y1));
+  }
+  return UnreachableWindow{reached, terminals_inside, touches_edge};
+}
+
+std::optional<std::uint64_t> count_unreachable_repair_field(
+    const FieldSpec& spec, std::span<const std::int32_t> targets) {
+  if (spec.window.valid()) return std::nullopt;
+  const auto proof = prove_unreachable_window(spec, targets, 4096);
+  if (!proof) return std::nullopt;
+  return proof->settled;
+}
+
+std::optional<UnreachableWindow> count_unreachable_window(
+    const FieldSpec& spec, std::span<const std::int32_t> targets) {
+  // Bound the speculative work on reachable main-pass fields. Larger source
+  // lists and small target lists go straight to the ordinary field.
+  if (spec.sources.size() > 512 || targets.size() < 256) return std::nullopt;
+  return prove_unreachable_window(spec, targets, 256);
 }
 
 namespace {
@@ -558,7 +641,7 @@ constexpr std::uint32_t kTopEdge = std::uint32_t{1} << 28;
 constexpr std::uint32_t kBottomEdge = std::uint32_t{1} << 29;
 constexpr std::uint32_t kLeftEdge = std::uint32_t{1} << 30;
 constexpr std::uint32_t kRightEdge = std::uint32_t{1} << 31;
-constexpr std::uint64_t kPrepareAfterSettled = 8192;
+constexpr std::uint64_t kPrepareAfterSettled = 2048;
 constexpr std::size_t kMaxPreparedCells = 8'000'000;
 
 // The prepared loop owns the heap until this field completes. Entries left
@@ -665,11 +748,9 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
     }
   };
 
-  while (!heap.empty()) {
-    const auto [distance, tagged_cell] = heap.pop();
-    if (distance > best_source) break;
+  const auto expand = [&](std::uint32_t distance, int tagged_cell) {
     const int cell = tagged_cell & kCellIdMask;
-    if (distance > dist[cell]) continue;
+    if (distance > dist[cell]) return;
     ++settled;
 
     // Two or four contiguous layer planes; comparisons avoid an integer divide.
@@ -745,6 +826,28 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
         if (other != layer)
           relax(other * cells_per_layer + column_cell, spec.via_cost, Arrival::via);
     }
+  };
+  if (spec.allow_via && spec.via_cost == 0) {
+    while (!heap.empty()) {
+      const auto [distance, tagged_cell] = heap.pop();
+      if (distance > best_source) break;
+      expand(distance, tagged_cell);
+    }
+    return;
+  }
+  while (!heap.empty()) {
+    const bool processed = heap.drain_minimum(best_source, [&](auto distance, auto group) {
+      constexpr std::size_t lookahead = 5;
+      for (std::size_t end = group.size(); end > 0; --end) {
+        if (end > lookahead) {
+          const int next = group[end - 1 - lookahead] & kCellIdMask;
+          __builtin_prefetch(dist + next, 0, 1);
+          __builtin_prefetch(entries + next, 0, 1);
+        }
+        expand(distance, group[end - 1]);
+      }
+    });
+    if (!processed) break;
   }
 }
 
@@ -879,7 +982,10 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
       std::ranges::all_of(spec.layer_dirs, [](auto mask) { return mask == kAllDirections; }) &&
       (!spec.allow_rip || spec.rip_pen < kEntryMask - UINT16_MAX) &&
       static_cast<std::size_t>(plane) <= kMaxPreparedCells;
+  // Every valid seed has distance zero. When the initial group itself reaches
+  // the threshold we can prepare its rows before the first pop.
   auto handoff_after = prepare_rows ? kPrepareAfterSettled : UINT64_MAX;
+  if (prepare_rows && heap.seed_count() >= kPrepareAfterSettled) handoff_after = 0;
   while (!heap.empty()) {
     if (relaxations == handoff_after) {
       const auto flag_words = (static_cast<std::size_t>(H) + sizeof(std::uint32_t) - 1) /

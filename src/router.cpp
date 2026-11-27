@@ -2395,8 +2395,46 @@ struct JobField {
   std::uint64_t widened_skipped = 0;
 };
 
-/// Run the escalation ladder for one job into its own buffer.  Read-only with
-/// respect to the grid, which is what makes the batch safe.
+/// Pick the cheapest source in one window. On success the distance plane is
+/// available for traceback. A certified failure needs only its count and seal.
+static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> targets,
+                           std::span<const std::int32_t> ordered_sources, std::uint32_t* dist,
+                           bool use_gpu, FieldStats& stats, std::int32_t& cell,
+                           std::uint32_t& distance) {
+  double proof_ms = 0;
+  if (!use_gpu) {
+    const auto start = Clock::now();
+    std::optional<UnreachableWindow> proof;
+    try {
+      proof = count_unreachable_window(spec, targets);
+    } catch (const std::bad_alloc&) {
+      // The caller already owns the distance plane for the ordinary search.
+    }
+    proof_ms = seconds_since(start) * 1000.0;
+    if (proof) {
+      stats.relaxations += proof->settled;
+      stats.ms = proof_ms;
+      stats.backend = "cpu";
+      stats.gpu = stats.capped = stats.early_stopped = false;
+      stats.stop_distance = kDistInf;
+      stats.exhausted = proof->terminals_inside;
+      stats.touches_artificial_edge = proof->touches_edge;
+      stats.sealed = stats.exhausted && !stats.touches_artificial_edge;
+      // No source can be selected. Only a successful pick consumes dist.
+      return;
+    }
+  }
+  compute_field(spec, targets, dist, use_gpu, &stats);
+  stats.ms += proof_ms;
+  for (const auto c : ordered_sources) {
+    if (dist[c] < distance) {
+      distance = dist[c];
+      cell = c;
+    }
+  }
+}
+
+/// Run the escalation ladder for one job in its private buffer.
 void compute_job_field(const Board& board, const NetJob& job,
                        bool use_gpu, JobField& out) {
   FieldSpec spec = job.spec;
@@ -2424,15 +2462,11 @@ void compute_job_field(const Board& board, const NetJob& job,
     if (level == 2 && level2_covered) break;
 
     FieldStats fs;
-    compute_field(spec, job.targets, out.dist.data(), use_gpu, &fs);
+    pick_in_window(spec, job.targets, job.sources, out.dist.data(), use_gpu, fs,
+                   out.cell, out.d);
     ++out.fields;
     out.relaxations += fs.relaxations;
     out.ms += fs.ms;
-    for (const auto c : job.sources)
-      if (out.dist[c] < out.d) {
-        out.d = out.dist[c];
-        out.cell = c;
-      }
     // B2: same certificate as the other two ladders.  The level-0 field proves
     // the source cluster unreachable in the whole component; levels 1/2 cannot
     // change that verdict.
@@ -4772,7 +4806,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             }
             if (level == 2 && level2_covered) break;  // level-1 window covered the board
 
-            compute_field(spec, target_cells, dist.data(), options.use_gpu, &fstats);
+            pick_in_window(spec, target_cells, source_cells, dist.data(), options.use_gpu,
+                           fstats, best_cell, best_d);
             if (options.verbose)
               log("    field: level " + std::to_string(level) + ", " +
                   std::string(fstats.backend) + ", " + std::to_string(fstats.relaxations) +
@@ -4785,11 +4820,6 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
               stats.backend = fstats.backend;
             }
 
-            for (const auto c : source_cells)
-              if (dist[c] < best_d) {
-                best_d = dist[c];
-                best_cell = c;
-              }
             // B2: the level-0 field is exhausted and sealed, i.e. the reachable
             // set is the whole component and contains no source cell.  Levels
             // 1/2 are provably useless: keep the verdict (no cell, kDistInf)

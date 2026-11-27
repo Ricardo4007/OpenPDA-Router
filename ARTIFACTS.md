@@ -11,16 +11,16 @@ still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
 
 | Research artifact | SHA-256 |
 |---|---|
-| `build/openpda-route-tenfold.exe` | `CFB44496F8A9A4ADF2AC6942D985538DEFB12CD269DC2621F3B906FEFBC48C01` |
-| `profiles/openpda-tenfold-r2-b72445347bcb.profdata` | `B72445347BCB07FCF8B0914FC09FD6EB093AFC0126B157878C9076A58B361BDC` |
-| Working-tree native sources and headers | `301C9F5A541B844E1D6E3A79310E21951085DF7CFE6520876EC950DCC9394DE2` |
+| `build/openpda-route-tenfold.exe` | `BCC3126AAFA681B1DD8E49EE189D0335D2D5846EA007B52E5AB881D2FD097660` |
+| `profiles/openpda-tenfold-r3-b5b8683df8e2.profdata` | `B5B8683DF8E296D794F13682170F491259FA3AF2BA73C70D63CA06C70781D834` |
+| Working-tree native sources and headers | `858B737BADA06E3FA52881FC6F5F2AAF044586C2385F718263BA34FC3CC5A5FB` |
 
 The experimental profile was trained on N32, STM32 and Hades with
 `-TrainMixed`. The training build and a second build from the frozen
 profile produced the same binary. Reproduce from this branch with:
 
 ```powershell
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r2-b72445347bcb.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r3-b5b8683df8e2.profdata `
     -Out build/openpda-route-tenfold.exe -ObjDir build/tenfold-rebuild-obj
 ```
 
@@ -28,8 +28,12 @@ The first research build, from `87ce864`, is retained as
 `build/openpda-route-tenfold-r1.exe` (`40BCB0B663CFAA429D9BD4A476899CC31C98FDB33F1A775278ABF5CBF8278EA6`).
 Its frozen profile is `profiles/openpda-tenfold-29c8dfe5cb82.profdata`
 (`29C8DFE5CB82248FF13A66E0270415E79705058ADB775EB6E3E383FD9B7F02FB`).
-The [second-round log](PERF_TUNING_LOG.md#tenfold-exploration-second-round-2026-11-27)
-records both comparisons, correctness checks and alternative prototypes.
+The second research build, from `4e0e3cd`, is retained as
+`build/openpda-route-tenfold-r2.exe` (`CFB44496F8A9A4ADF2AC6942D985538DEFB12CD269DC2621F3B906FEFBC48C01`).
+Its frozen profile is `profiles/openpda-tenfold-r2-b72445347bcb.profdata`
+(`B72445347BCB07FCF8B0914FC09FD6EB093AFC0126B157878C9076A58B361BDC`).
+The [third-round log](PERF_TUNING_LOG.md#tenfold-exploration-third-round-2026-11-27)
+records the current comparisons, correctness checks and alternative prototypes.
 
 ## Current delivery
 

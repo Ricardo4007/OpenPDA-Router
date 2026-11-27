@@ -35,6 +35,11 @@ work instead removes dominated neighbour relaxations, reuses contact information
 within a prune round, and counts reachable cells directly on eligible, proven
 unreachable final stitches. [Second-round data](PERF_TUNING_LOG.md#tenfold-exploration-second-round-2026-11-27)
 
+Round three extends exact counting to eligible failed window picks. It
+rechecks the original seal and keeps numeric distances for successful
+traceback. Other trials cover equal-key queue draining, prefetch, row
+preparation, zero-distance seeds, and parallel layer bands. [Third-round data](PERF_TUNING_LOG.md#tenfold-exploration-third-round-2026-11-27)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

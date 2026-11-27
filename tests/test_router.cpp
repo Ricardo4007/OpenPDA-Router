@@ -433,6 +433,78 @@ void test_unreachable_repair_count() {
   check(!count_unreachable_repair_field(sp, targets), "directed repair defers to weighted search");
 }
 
+void test_counted_window_seal() {
+  constexpr nm pitch = 100'000;
+  Grid g = make_grid(8 * NM_PER_MM, 6 * NM_PER_MM, pitch, Rules{}, 4);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  const auto cage = [&](int x, int y) {
+    for (int l = 0; l < g.L; ++l)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+          if (dx || dy) g.set_cell_occ(g.idx(l, x + dx, y + dy), kOccConflict);
+  };
+  cage(8, 7);
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.window = {3 * pitch, 2 * pitch, 43 * pitch, 31 * pitch};
+  const std::array<int, 1> source{g.idx(0, 8, 7)};
+  spec.sources = source;
+  const int target = g.idx(0, 25, 18);
+  std::vector<int> targets(260, target);
+  std::vector<std::uint32_t> dist(g.cells.size());
+  auto compare = [&](bool inside, bool touch, const char* description) {
+    FieldStats weighted;
+    compute_field(spec, targets, dist.data(), false, &weighted);
+    const auto proof = count_unreachable_window(spec, targets);
+    check(proof && !weighted.early_stopped && proof->settled == weighted.relaxations &&
+          proof->terminals_inside == inside && weighted.exhausted == inside &&
+          proof->touches_edge == touch && weighted.touches_artificial_edge == touch &&
+          weighted.sealed == (inside && !touch), description);
+  };
+  compare(true, true, "window flood reproduces the artificial-edge touch");
+  cage(25, 18);
+  compare(true, false, "window flood certifies an interior caged target");
+  const int outside = g.idx(1, 60, 42);
+  targets.push_back(outside);
+  compare(false, false, "a passable target outside the window prevents sealing");
+  g.set_cell_occ(outside, kOccConflict);
+  compare(true, false, "a blocked outside target leaves the seal valid");
+  spec.window = {23 * pitch, 16 * pitch, 41 * pitch, 30 * pitch};
+  compare(false, false, "a source outside the window prevents sealing");
+  spec.window = {25 * pitch, 18 * pitch, 25 * pitch, 18 * pitch};
+  compare(false, false, "a single-cell window counts only its reachable cells");
+}
+
+void test_equal_price_frontier() {
+  Grid g = make_grid(10 * NM_PER_MM, 8 * NM_PER_MM, 100'000, Rules{}, 4);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  std::vector<int> seeds;
+  for (int y = 2; y < 62; ++y)
+    for (int x = 2; x < 62; ++x) seeds.push_back(g.idx(0, x, y));
+  const std::array<int, 2> sources{g.idx(0, 32, 32), g.idx(3, 98, 78)};
+  std::vector<std::uint8_t> mask(g.cells.size(), 1);
+  std::vector<std::uint32_t> grouped(g.cells.size()), general(g.cells.size());
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.sources = sources;
+  for (const auto via_cost : {0u, 1u, 255u, 256u}) {
+    spec.via_cost = via_cost;
+    spec.allow = nullptr;
+    FieldStats a, b;
+    compute_field(spec, seeds, grouped.data(), false, &a);
+    spec.allow = mask.data();
+    compute_field(spec, seeds, general.data(), false, &b);
+    check(a.stop_distance == 0 && a.relaxations == b.relaxations && grouped == general,
+          "an initial zero-key group preserves same-price pushes and all tentative costs");
+  }
+}
+
 void test_field_early_stop_matches_full() {
   // Same wall/gap fixture: an early-stopped field must agree with the full one
   // on every cell that can matter to the trace-back, and on the chosen source.
@@ -1430,6 +1502,8 @@ int main() {
   test_field_early_stop_matches_full();
   test_stitch_source_proof();
   test_unreachable_repair_count();
+  test_counted_window_seal();
+  test_equal_price_frontier();
   test_field_heap_reuse_is_transparent();
   test_large_field_handoff();
   test_packed_field_matches_three_plane();

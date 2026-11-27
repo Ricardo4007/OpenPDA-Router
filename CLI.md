@@ -96,6 +96,12 @@ one field and its actual reached-cell count to the report. An inconclusive
 certificate uses the ordinary weighted field. The explicit
 `--stitch-source-proof` option can return immediately after the source proof.
 
+For ordinary CPU source picks in a search window, the research build can
+use the same reachability principle and separately check the artificial
+window edges. A failed pick returns the exact settled count and original
+widening decision. A successful pick supplies the weighted field used for
+traceback. The field probe and GPU paths keep their existing behavior.
+
 Cost units: 10 = one straight grid step (0.05 mm at the default grid), so
 `--via-cost 150` is worth 0.75 mm of detour and `--rip-pen 600` is worth 3 mm.
 The 600 default is measured: at 60 the reference board left dangling stubs that

@@ -1467,3 +1467,143 @@ Retain round 2 on the research branch with its own binary and the new frozen
 profile. The production pipeline continues to use `F4531B7D…`. Per-round
 timings are in `final-ab/samples.jsonl`, the default counter and DRC audit in
 `quality/summary.json`, and the cross-baseline analysis in `results.json`.
+
+## Tenfold exploration, third round (2026-11-27)
+
+The incremental control is research commit `4e0e3cd`, binary `CFB44496…`,
+frozen mixed profile `B7244534…`. The original tenfold target remains the
+`F4531B7D…` release. The two-board CPU gate uses the original net order,
+costs, windows and budgets. The output hash and every non-timing report
+field must match. The following are short paired screens against round 2
+using its frozen profile. The final source was separately retrained.
+
+| Experiment | Four-phase speedup | Observation |
+|---|---:|---|
+| Drain one distance group in LIFO order | 1.098× | Positive edge costs prevent new entries into the current group. |
+| Group drain with prefetch | 1.133× | Prefetch the distance and entry for a cell five items ahead. |
+| Group, then sort by arrival direction | 0.884× | Redistribution cost outweighed branch savings. |
+| Eager row preparation | 1.048× | Preparing the complete active window spent time on unused rows. |
+| Switch to fully prepared rows after 75% coverage | 1.146× | Extra hot-loop specialization produced mixed phase results. |
+| Settle interior zero-price seeds in bulk | 0.983× | On Hades GND, 13,148,629 seeds qualified but checking neighbours and via legality added work. |
+| Prune leaf or equivalent-neighbour certificate | 0.891× | The extra adjacency checks failed to improve prune or total wall. |
+| Count failed main-pass window fields | 1.111× | Reconstruct the precise reachable support and seal status before widening. |
+| Group drain, prefetch and counted windows | 1.277× | Two rounds. A later screen in a different timing window gave 1.144×. |
+| AVX2 support-plane construction | 1.155× | Same later panel as the 1.144× scalar combination. Keep the scalar implementation. |
+
+The retained heap drains equal-cost groups in the original order. A zero-cost
+via can push into the current group, so such fields keep the individual-pop
+path. Diagnostics and unsupported restrictions likewise use the existing
+general loop. Each valid seed will be settled at cost zero. Large initial
+groups can enter the prepared-row loop immediately.
+
+The ordinary inline and precomputed window ladders now use a decision-only
+count for eligible failures. The source exclusion check uses a small budget
+of 256 cells; a missing certificate executes the ordinary weighted field.
+A successful proof floods target support in the clipped window with a
+finite-cost witness and checks the original artificial-edge criterion.
+A passable target or any source outside the window prevents sealing.
+Successful source picks always retain a complete numeric field for traceback.
+The public numeric field computation continues to provide tentative labels
+beyond its early stop. Parallel proof workspaces share a 32 MiB reservation
+for window planes and event lists.
+
+An instrumented run also executed the weighted reference at every certified
+main-pass window. On Hades signals the 25 certificates accounted for
+38,552,737 settled cells, and on STM32 GND one accounted for 1,111,902.
+Every weighted count, source rejection and seal matched. Neither of the
+other phases had a hit. In 600 additional random synthetic cases, 452
+certificates accounted for 750,777 finite cells. The cases included 91
+sealed windows, 20 with a reachable artificial edge, 341 with outside or
+invalid terminals, and 148 fallbacks. The 88-field differential, including
+zero-price vias and partially settled distance planes, checked 2,706,348
+distance values plus counters byte for byte. Local traces and screen
+summaries are under `build/tenfold-round3-1795779083042`.
+
+### Parallel layer bands
+
+An independent four-worker prototype processed one copper layer per
+worker. An edge crossing layers costs at least the via price, so workers
+can process an entire lower-price interval before exchanging via proposals.
+If the closest source falls inside the last interval, the prototype counts
+only the settled sublevel and restores the exact one-step tentative shell.
+It does not reorder nets or their copper commits.
+
+At the original via-width setting, the serial exchange variant measured
+1.013× and the destination-owned parallel exchange variant 1.000× in two
+rounds each. A separate real-board trace dispatched 43 Hades signals fields
+and 107 Hades GND fields. The latter covered 83,405,598 settled cells in
+377 bands. The implementation exercised real parallel work and reproduced
+the controls, but did not deliver a reliable end-to-end gain.
+
+The 16- and 48-price variants bounded extra work in the last interval and
+stopped local pops above the newly discovered global source bound. Their
+two-round screens were 1.039× and 1.056× over round 2. Both remained
+experimental given the thread, synchronization and memory costs. The
+destination-owned and narrower variants matched the independent synthetic
+distance files, including costs above the early-stop distance.
+
+### Third-round exactness gate
+
+The retained Clang 23.1.5 `/O2 /MT /arch:AVX2 -flto` candidate was trained
+with `-TrainMixed`. The training executable and frozen-profile rebuild both
+produced `BCC3126AAFA681B1DD8E49EE189D0335D2D5846EA007B52E5AB881D2FD097660`.
+The frozen profile is `B5B8683DF8E296D794F13682170F491259FA3AF2BA73C70D63CA06C70781D834`.
+The source hash is `858B737BADA06E3FA52881FC6F5F2AAF044586C2385F718263BA34FC3CC5A5FB`.
+Both native test profiles passed, including GPU parity. All four N32
+functional replays passed and matched 48 / 32 / 26 / 13 archived boards.
+
+Fixed-input KiCad DRC retained 21 / 4 / 49 / 11 unconnected items in the
+four phases. The class sets and all counts outside inherited Hades
+`shorting_items` matched. The independently refilled full Hades pipelines
+both ended at 7 unconnected. Final violations were 250 vs 258, entirely
+explained by inherited PTH-pad shorting findings (48 vs 56). Routing the
+same pre-refilled input `3E75D841…` gave identical boards and non-timing
+reports for signals (`CD3B7179…`) and GND (`B0BDEB07…`).
+
+All four phase boards and non-timing reports also matched round 2 with
+the explicit `--stitch-source-proof` option, which can skip an entire field.
+
+The separate working-set sweep measured 136.19 / 37.02 / 221.46 / 133.93
+MiB for round 3, against 143.70 / 37.05 / 211.46 / 133.82 MiB for round 2.
+See `quality/summary.json` and `shared-refill/summary.json` in the run directory.
+
+### Third-round interleaved benchmark
+
+| Fixed phase | Release median s | Round 2 median s | Round 3 median s | Speedup vs round 2 | Speedup vs release |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.531 | 0.342 | 0.320 | 1.067× | 1.709× |
+| STM32 GND | 0.815 | 0.493 | 0.445 | 1.102× | 1.828× |
+| Hades signals | 9.736 | 3.177 | 2.617 | 1.245× | 3.846× |
+| Hades GND | 7.885 | 4.586 | 4.101 | 1.130× | 2.066× |
+
+The medians of the six four-phase sums were 19.680 / 9.020 / 7.496 s.
+The primary metric takes the ratio within each round, then its median:
+**1.198× against round 2, 2.783× against the release**. Round 3 was faster
+on 23/24 phase pairs over round 2 and 24/24 over release. The six release
+ratios ranged from 2.064× to 3.189×. Including router process startup and
+I/O gave 1.198× and 2.746× respectively. KiCad ran separately.
+Matched non-PGO builds (`F35B6BFF…` → `0E22FBA2…`) measured 1.162× over
+round 2 in two rounds, with phase ratios of 0.944 / 1.003 / 1.488 / 0.964.
+The incremental gain is workload- and profile-dependent.
+
+The tenfold target in the six-round window was 1.968 s. Hades GND dominates
+the remaining time, with a median 3.563 s in the pass loop and 0.347 s in
+prune. Its median wall cost outside field computation was at least 1.032 s.
+
+As a check on the spread of the release ratios, a separate four-round
+two-binary comparison measured 2.600 / 2.425 / 2.286 / 2.379×, median
+**2.402×**. Its individual phase medians were 1.671 / 1.892 / 2.980 / 2.106×.
+Use both windows to describe the magnitude of the cumulative gain. The
+confirmed result remains well short of 10×.
+
+Retain the third-round research executable and frozen profile. The previous
+research binary is archived as `build/openpda-route-tenfold-r2.exe`; the
+production router remains `F4531B7D…`. The published research binary
+reproduced the pinned STM32 signals board in a post-copy smoke run. The
+three-binary and confirmation results are in `final-ab` and `confirm`:
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate previous build/openpda-route-tenfold-r2.exe `
+  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round3-replay
+```
