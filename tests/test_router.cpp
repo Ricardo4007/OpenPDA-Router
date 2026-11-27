@@ -1,6 +1,7 @@
 // Router behaviour tests.  These build boards in memory, so they do not depend
 // on KiCad parsing and run in milliseconds.
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -128,6 +129,127 @@ void test_two_pads() {
   check(legal(b, 210'000.0), "the route passes the exact gate");
 }
 
+void test_priced_branch_alternative() {
+  constexpr nm m = NM_PER_MM;
+  auto branch = track(2, 0, 5*m, 2*m, 5*m, 8*m);
+  branch.uid = 11;
+  Board board = make_board({smd(1, 2*m, 5*m), smd(1, 8*m, 5*m),
+                            smd(2, 5*m, 2*m), smd(2, 5*m, 8*m), branch});
+  auto opt = options(0);
+  opt.only_nets = {"N1"};
+  opt.rip_nets = {2};
+  opt.edit_uids = {branch.uid};
+  opt.net_regions[1] = {parse_region("RECT:1.5,4.8,8.5,5.2")};
+  opt.allow_via = opt.stitch = opt.prune = false;
+  opt.plan_topology = opt.plan_connected = true;
+  opt.plan_rounds = 1;
+  opt.plan_nets = 2;
+  opt.threads = 1;
+  const auto result = route(board, Rules{}, opt);
+  check(result.topology_branch_alternates > 0 && !result.topology_branch_unresolved,
+        "pricing finds a legal off-footprint replacement for a cut branch");
+}
+
+void test_scoped_cleanup() {
+  auto selected = track(1, 0, 1'000'000, 1'000'000, 2'000'000, 1'000'000);
+  auto foreign = selected;
+  foreign.net = 2;
+  foreign.uid = 2;
+  foreign.a.y = foreign.b.y = 3'000'000;
+  auto locked = selected;
+  locked.uid = 3;
+  locked.locked = true;
+  locked.a.y = locked.b.y = 5'000'000;
+  selected.uid = 1;
+  Board b = make_board({selected, foreign, locked});
+  auto opt = options(0);
+  opt.only_nets = {"N1"};
+  opt.stitch = false;
+  const auto stats = route(b, Rules{}, opt);
+  check(stats.pruned == 1 && b.items.size() == 2, "selected cleanup only drops authorized copper");
+  check(std::ranges::any_of(b.items, [&](const Item& it) {
+    return it.uid == foreign.uid && it.a == foreign.a && it.b == foreign.b && it.net == foreign.net;
+  }), "foreign unselected copper survives byte-relevant geometry");
+  check(std::ranges::any_of(b.items, [&](const Item& it) {
+    return it.uid == locked.uid && it.a == locked.a && it.b == locked.b && it.locked;
+  }), "selected but locked copper survives cleanup");
+}
+
+void test_drill_clearance_geometry() {
+  auto hole = wall(3'000'000, 4'000'000, 800'000, 800'000);
+  hole.drill = 800'000;
+  hole.npth = true;
+  auto near = track(1, 0, 2'000'000, 4'729'200, 4'000'000, 4'729'200, 160'000);
+  check(!geom::copper_hole_clear(near, hole, 250'000), "0.2492 mm copper-to-hole fails 0.25 mm rule");
+  near.a.y = near.b.y = 4'730'000;
+  check(geom::copper_hole_clear(near, hole, 250'000), "copper-to-hole accepts exact equality");
+  hole.drill_y = 1'600'000;
+  hole.drill_offset = {350'000, 0};
+  hole.ca = 0;
+  hole.sa = 1;
+  auto slot_end = track(1, 1, 4'400'000, 3'700'000, 4'400'000, 4'300'000, 160'000);
+  check(!geom::copper_hole_clear(slot_end, hole, 250'000), "rotated NPTH slot uses both dimensions and offset");
+  auto v = via(1, 4'500'000, 4'000'000);
+  check(!geom::drills_clear(v, hole, 250'000), "drill-to-drill checks the slot on either layer");
+}
+
+void test_complete_and_capped_field_probe() {
+  Board b = make_board({smd(1, 2'000'000, 3'000'000), smd(1, 8'000'000, 3'000'000),
+                        smd(2, 5'000'000, 3'000'000)});
+  b.pad_ids = {{"J1.1", "one"}, {"J2.1", "two"}, {"U1.1", "three"}};
+  Rules rules;
+  rules.grid = 100'000;
+  auto opt = options();
+  opt.allow_rip = false;
+  opt.layer_dirs[0] = parse_directions("0,45,90,270,315");
+  opt.layer_costs[1] = 3;
+  opt.regions.push_back(parse_region("RECT:1,2,10,5"));
+  const Rect win{1'100'000, 2'100'000, 9'800'000, 4'900'000};
+  const auto complete = probe_field(b, rules, opt, 1, "J2.1", "J1.1", win, 0);
+  Grid grid = make_grid(b.width, b.height, rules.grid, rules, b.layers);
+  build(grid, b.items, rules);
+  FieldSpec spec;
+  spec.grid = &grid;
+  spec.net = 1;
+  spec.allow_rip = false;
+  spec.layer_dirs = opt.layer_dirs;
+  spec.layer_costs = opt.layer_costs;
+  spec.window = win;
+  const auto mask = build_region_mask(grid, opt.regions);
+  spec.allow = mask.data();
+  std::vector<std::int32_t> seeds;
+  for (int y = 0; y < grid.H; ++y)
+    for (int x = 0; x < grid.W; ++x)
+      if (geom::point_distance(b.items[1], {x * grid.cell, y * grid.cell}) <= 0)
+        seeds.push_back(grid.idx(0, x, y));
+  std::vector<std::uint32_t> expected(grid.cells.size());
+  compute_field(spec, seeds, expected.data(), false, nullptr);
+  bool equal = true;
+  int mapped = 0;
+  for (int l = 0; l < grid.L; ++l)
+    for (int y = 0; y < complete.height; ++y)
+      for (int x = 0; x < complete.width; ++x)
+        equal &= complete.costs[mapped++] == expected[grid.idx(l, x + complete.x0, y + complete.y0)];
+  check(equal && !complete.stats.capped && complete.source_cost != kDistInf,
+        "full probe matches every production field cell with directional and via costs");
+  const auto capped = probe_field(b, rules, opt, 1, "J2.1", "J1.1", win, 10);
+  bool pending = false;
+  equal = true;
+  for (std::size_t i = 0; i < capped.state.size(); ++i) {
+    if (capped.state[i] == ProbeCell::Pending) pending = true;
+    if (capped.state[i] == ProbeCell::Distance) equal &= capped.costs[i] == complete.costs[i];
+    else equal &= capped.costs[i] == kDistInf;
+  }
+  check(capped.stats.capped && capped.stats.relaxations == 10 && pending && equal,
+        "capped probe exports only settled values and marks pending cells");
+
+  opt.via_cost = kDistInf;
+  opt.layer_dirs.fill(kAllDirections);
+  const auto overflow = probe_field(b, rules, opt, 1, "J2.1", "", win, 0);
+  check(std::ranges::find(overflow.state, ProbeCell::Overflow) != overflow.state.end(),
+        "probe distinguishes cost overflow from unreachable cells");
+}
+
 void test_detour() {
   Board b = make_board({smd(1, 2 * NM_PER_MM, 5 * NM_PER_MM),
                         smd(1, 14 * NM_PER_MM, 5 * NM_PER_MM),
@@ -236,6 +358,31 @@ void test_field_matches_dijkstra() {
   check(dist[g.idx(0, 48, 20)] != kDistInf, "the field reaches through the gap");
   check(dist[g.idx(0, 12, 12)] != kDistInf, "the field is finite on the target side");
   check(st.relaxations > 0, "the field did work");
+}
+
+void test_stitch_source_proof() {
+  Grid g = make_grid(8 * NM_PER_MM, 8 * NM_PER_MM, 100'000, Rules{}, 2);
+  const std::array<int, 1> sources{g.idx(0, 10, 10)};
+  const std::array<int, 1> targets{g.idx(0, 70, 70)};
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.sources = sources;
+  spec.allow_via = false;
+  // A passable board larger than the probe budget must defer to the field.
+  std::ranges::fill(g.cells, 0u);
+  check(!source_component_excludes_targets(spec, targets), "source proof defers on budget");
+  for (int y = 9; y <= 11; ++y)
+    for (int x = 9; x <= 11; ++x)
+      if (x != 10 || y != 10) g.set_cell_occ(g.idx(0, x, y), kOccConflict);
+  check(source_component_excludes_targets(spec, targets), "closed cage excludes a distant target");
+  check(!source_component_excludes_targets(spec, sources), "source coinciding with a target survives");
+  spec.allow_via = true;
+  check(!source_component_excludes_targets(spec, targets), "source proof allows an escape on another layer");
+  spec.allowed_layers = kBitF;
+  check(source_component_excludes_targets(spec, targets), "layer-limited source remains enclosed");
+  g.set_cell_occ(g.idx(0, 11, 11), 0);
+  check(!source_component_excludes_targets(spec, targets), "diagonal exit defers to the ordinary field");
 }
 
 void test_field_early_stop_matches_full() {
@@ -1096,8 +1243,73 @@ void test_incumbent_score_order() {
   check(!(c < a), "the ordering is strict");
 }
 
+void test_topology_probe() {
+  const nm mm = NM_PER_MM;
+  Board b = make_board({
+      smd(1, 1 * mm, 1 * mm), smd(1, 7 * mm, 1 * mm),
+      smd(2, 1 * mm, 3 * mm), smd(2, 7 * mm, 3 * mm),
+      wall(4 * mm, 850'000, 200'000, 1'700'000),
+      wall(4 * mm, 3'150'000, 200'000, 1'700'000)});
+  b.width = 8 * mm;
+  b.height = 4 * mm;
+  b.items[4].layer_mask = b.items[5].layer_mask = kBitF;
+  Rules rules;
+  rules.clearance = 100'000;
+  auto opt = options(0);
+  opt.allow_via = false;
+  opt.net_layers = {{1, kBitF}, {2, kBitF}};
+  const auto capacity = probe_topology(b, rules, opt, 0);
+  check(capacity.contains("\"class\": \"CUT_OVERFULL\"") &&
+        capacity.contains("\"demand\": 2, \"capacity_upper_bound\": 1"),
+        "two F.Cu demands exceed the one-slot cut even with spare B.Cu");
+  Board two_cuts = b;
+  two_cuts.width = 12 * mm;
+  two_cuts.items[3].a.x = two_cuts.items[3].b.x = 11 * mm;
+  two_cuts.items.push_back(smd(1, 11 * mm, 1 * mm));
+  for (const auto i : {4u, 5u}) {
+    auto extra = b.items[i];
+    extra.a.x = extra.b.x = 9 * mm;
+    two_cuts.items.push_back(extra);
+  }
+  const auto pair_cuts = probe_topology(two_cuts, rules, opt, 0);
+  const auto right_pair = pair_cuts.find("\"from\": [\"1\"], \"to\": [\"6\"]");
+  check(right_pair != std::string::npos &&
+        std::string_view(pair_cuts).substr(right_pair, pair_cuts.find('\n', right_pair) - right_pair)
+            .contains("\"class\": \"CUT_OVERFULL\""),
+        "a three-cluster net receives a witness for each separated pair");
+  b.items[4].hy += 300'000;
+  b.items[5].hy += 300'000;
+  check(probe_topology(b, rules, opt, 0).contains("\"class\": \"WALLED\""),
+        "a complete fixed wall exhausts the reachability search");
+  check(probe_topology(b, rules, opt, 1).contains("\"class\": \"BUDGET\""),
+        "a search cap is not evidence of a wall");
+  b.items.resize(4);
+  b.net_names.push_back("AUTHORISED");
+  b.items.push_back(track(3, 0, 4 * mm, 0, 4 * mm, 4 * mm));
+  b.items.back().uid = 99;
+  opt.only_nets = {"N1"};
+  opt.rip_nets = {3};
+  check(probe_topology(b, rules, opt, 0).contains(
+            "\"current\": \"unreachable\", \"fixed_only\": \"reachable\", \"removed_foreign_items\": 1, \"class\": \"CONGESTION\""),
+        "fixed-only reach can remove explicitly authorised foreign copper");
+  opt.edit_uids = {100};
+  check(probe_topology(b, rules, opt, 0).contains("\"class\": \"WALLED\""),
+        "the fixed-only model honours the object allow-list");
+  opt.edit_uids = {99};
+  b.items.back().locked = true;
+  check(probe_topology(b, rules, opt, 0).contains("\"class\": \"WALLED\""),
+        "the fixed-only model honours locked copper");
+  opt.neckdown.push_back({1, 100'000, 100'000, 500'000});
+  check(probe_topology(b, rules, opt, 0).contains("\"class\": \"UNSUPPORTED\""),
+        "neckdown is explicitly unsupported by the capacity raster");
+}
+
 int main() {
   test_two_pads();
+  test_priced_branch_alternative();
+  test_scoped_cleanup();
+  test_drill_clearance_geometry();
+  test_complete_and_capped_field_probe();
   test_detour();
   test_caged_is_exhausted();
   test_rips_and_rejoins();
@@ -1107,6 +1319,7 @@ int main() {
   test_cells_cache();
   test_field_matches_dijkstra();
   test_field_early_stop_matches_full();
+  test_stitch_source_proof();
   test_field_heap_reuse_is_transparent();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();
@@ -1116,6 +1329,7 @@ int main() {
   test_field_mask_restricts();
   test_plan_closes_without_passes();
   test_plan_cannot_open_a_sealed_net();
+  test_topology_probe();
   test_prune_keeps_via_plane_path();
   test_prune_removes_isolated_island();
   test_prune_keeps_mid_track_plane();

@@ -21,9 +21,7 @@ toolchain parameters from `README.md` apply here too (`-Cpu`, `-ClangRoot`,
 Every run recompiles from scratch: ten translation units are cheap and a stale
 object after a header change is not.
 
-Both the LTO and the `-SkipLto` profiles must be green.  `-SkipLto` is the
-diagnostic build that exposes the GPU window parity issue (see
-`PERF_BACKLOG.md` E0).
+Both the LTO and the `-SkipLto` profiles must pass the GPU window parity matrix.
 
 ## Suites
 
@@ -33,19 +31,70 @@ diagnostic build that exposes the GPU window parity issue (see
 | `test_kicad.cpp` | KiCad reader and surgical rewriter against a real board |
 | `test_raster.cpp` | rasteriser against independent distance oracles |
 | `test_field_gpu.cpp` | GPU field against a CPU Dijkstra, every cell; skips without a GPU/NVRTC |
-| `test_select.cpp` | exact selector against brute-force enumeration |
-| `test_planner.cpp` | coarse planner properties |
-| `test_router.cpp` | router behaviour on in-memory boards |
+| `test_select.cpp` | exact selector against brute-force enumeration and exact nogood refinement |
+| `test_planner.cpp` | coarse planner, obstacle signatures and via portals |
+| `test_router.cpp` | router behaviour, fixed-wall reach, shared cut capacity, authorisation and probe budgets on in-memory boards |
 | `test_region.cpp` | runtime regions and 45-degree direction masks |
+| `test_quality.cpp` | mixed-grid seam costs, equal-cost traceback, ground return corridors, last same-layer outlet and mirrored reuse |
 
 ## Local fixtures
 
-`test_kicad` needs a real board for its byte-for-byte rewrite check:
+Stage 5 uses the local N32 Layout copy at
+`tests/n32/N32-Control-RevF/N32-Control.kicad_pcb` for the real-board
+`test_kicad` check when it is present. `-Board PATH` can select it
+explicitly. The revision directory includes the board, project rules,
+schematic and local libraries. The `tests/n32/` tree stays local.
+
+Run the N32 integration gate in a new scratch output directory:
+
+```powershell
+python bench/stage5_n32.py --router build/openpda-route.exe --out-dir build/n32-stage5-replay
+```
+
+The replay uses Rev F for PB1, SW1, SWCLK and the analogue paths. The two
+historical D1 snapshots are in the Rev D fixture directory as
+`stage5-d1-before.kicad_pcb` and `stage5-d1-closed-signals.kicad_pcb`.
+The script verifies their archived hashes, the Rev F input hash across each
+probe, all unselected copper UUIDs and bytes, and KiCad refill, DRC and
+schematic parity for the candidate boards. The extended gate also replays the
+mixed SWCLK seam, the D1 authorised joint repair and representation-independent
+cut diagnosis, crossing swaps, route return overlays, and the ADC3 reuse check.
+See [Stage 5](../PLAN_STAGE5.md).
+
+Run the global topology A/B on N32 Rev F and the archived D1 Rev D copy:
+
+~~~powershell
+python bench/stage5_topology_n32.py --router build/openpda-route.exe --out-dir build/n32-topology-replay
+~~~
+
+This keeps the ordinary routing passes off for both planners. The replay
+checks candidate coverage, performs KiCad refill and DRC, and checks repeat
+board hashes, topology counters, retained copper and read-only diagnostics.
+
+Replay the closeout bundle on the same N32 project copies:
+
+~~~powershell
+python bench/stage5_closeout_n32.py --router build/openpda-route.exe --out-dir build/n32-closeout-replay
+~~~
+
+The closeout verifies automatic SWCLK refinement, a real fitted ADC3
+template, equal-budget candidate generation, authorised D1 group repair,
+and a seeded genetic search with independent KiCad checks.
+The genetic replay checks the number of distinct board hashes, the number of
+native DRC runs, and the saved report for each repeated output.
+
+Replay the remaining memo checks, including independent refill after
+single-object perturbations, ground-via purposes, neighbour-outlet ranking
+and the positive and negative genetic path gates:
+
+~~~powershell
+python bench/stage5_memo_n32.py --router build/openpda-route.exe --out-dir build/n32-memo-replay
+~~~
+
+The fallback real-board fixture for the existing KiCad parser assertions is
 `tests/fixtures/first_mcu_controller.kicad_pcb`.  Fixtures are **not tracked**
 (`tests/**/*.kicad_pcb` is gitignored).  Without the file the board section
-prints `SKIP` and the test exits 0; pass a board as the first argument to run
-it against another copy, although the pinned assertions expect the documented
-fixture.
+prints `SKIP` and the synthetic parser tests still run.
 
 `test_router` builds its boards in memory and `test_field_gpu` builds its grids
 by hand, so the router and GPU suites need no files.  The benchmark boards

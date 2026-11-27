@@ -18,10 +18,10 @@ pass the board's own rules explicitly (see *Design rules*).
 
 | code | meaning |
 |---|---|
-| 0 | board written |
+| 0 | board written or requested diagnostics completed |
 | 1 | fatal error (bad file, unreadable board, internal error) |
-| 2 | usage error (unknown option, missing `--board`/`--output`) |
-| 3 | refused to write: the final exact check found clearance, edge or hole-to-hole violations in router-created copper |
+| 2 | usage error (unknown option, missing mode arguments, or conflicting paths) |
+| 3 | board refused by a geometry, connectivity, or repair-group constraint |
 
 Exit 3 is deliberate: the router never writes a board it cannot defend with
 exact geometry.  Inherited pad/pad copper and inherited hole pairs are reported
@@ -33,7 +33,7 @@ the refusal, with `violations`, `edge_violations` and `hole_violations`.
 | flag | default | meaning |
 |---|---|---|
 | `--board PATH` | required | input `.kicad_pcb` (text, KiCad 7–10) |
-| `--output PATH` | required | output board; only written when the final check passes |
+| `--output PATH` | required for routing | output board after the final check. Omit in diagnostics modes. |
 | `--phase signals\|gnd` | `signals` | `signals` routes every net except GND; `gnd` routes GND only |
 | `--report FILE` | none | JSON run report (counts, per-net opens, violations) |
 
@@ -53,7 +53,8 @@ changes the board rather than the effort spent on it.
 | `--track-width MM` | 0.2 | width of new copper **and** the width the raster plans with |
 | `--via-diameter MM` | 0.6 | via pad diameter |
 | `--via-drill MM` | 0.3 | via drill diameter |
-| `--hole-to-hole MM` | 0.25 | minimum plated-hole edge distance |
+| `--hole-to-hole MM` | 0.25 | minimum drill edge distance, including non-plated holes |
+| `--copper-to-hole MM` | 0 | minimum copper clearance to actual NPTH drills, including offsets and oval slots. Use the project's minimum in mm. |
 | `--edge-clearance MM` | 0.5 | copper to board edge |
 
 An item may carry a larger clearance than the board default (a pad's
@@ -76,6 +77,8 @@ use.
 | `--no-prune` | off | keep dangling stubs and idle vias (diagnostic; a historical 4-layer measurement put prune at ~18 s, but it has not been re-measured on the two benchmark boards, so do not quote it as a current cost) |
 | `--rip-pen N` | 600 | price for entering another net's copper, in cost units |
 | `--via-cost N` | 150 | price of a layer change, in cost units |
+| `--layer-cost LAYER=N` | 1 | multiplier for straight and diagonal steps on a named copper layer, integer 1–1000. Repeat for additional layers. Uses the CPU field. |
+| `--no-via` | off | prohibit new layer changes |
 | `--repair-depth N` | 1 | recursion depth when a ripped net is revived |
 | `--repair-budget N` | 24 | number of repairs one commit may perform |
 | `--no-rip` | off | never rip foreign copper (pure additive run, every phase) |
@@ -83,6 +86,7 @@ use.
 | `--gnd-no-rip` | off | GND phase may not rip (signals unaffected) |
 | `--gnd-rip` | accepted, no effect | kept for compatibility; GND ripping is the default |
 | `--no-stitch` | off | skip the final free-bridge pass |
+| `--stitch-source-proof` | off | check the source component before a final stitch repair. A component exhausted within 4,096 cells and disjoint from every target can skip the weighted field. An inconclusive check runs the ordinary field. Field counters measure the searches actually executed. |
 
 Cost units: 10 = one straight grid step (0.05 mm at the default grid), so
 `--via-cost 150` is worth 0.75 mm of detour and `--rip-pen 600` is worth 3 mm.
@@ -93,8 +97,11 @@ DRC counted.
 
 | flag | default | meaning |
 |---|---|---|
-| `--nets A,B,C` | empty | route only these net names (within the phase); an unknown name is a hard error |
+| `--nets A,B,C` | empty | route only these nets within the phase and restrict companion copper edits to their scope. An unknown name is an error. |
 | `--net-order A,B,C` | empty | route these nets first, in this order; the rest keep the difficulty order. One invocation, one grid, one congestion history. Unknown names are a hard error |
+| `--rip-nets A,B` | empty | authorize these additional nets to yield when the phase permits rip-up. |
+| `--edit-copper UUID,UUID` | empty | restrict edits to the listed input copper UUIDs within the network scope. |
+| `--protect-copper UUID,UUID` | empty | freeze listed tracks and vias. KiCad locks and explicit protection take precedence. |
 | `--region SPEC` | empty | restrict routing to this region; repeatable, the union is used. `RECT:x0,y0,x1,y1`, `POLY:x,y;x,y;...`, `CIRCLE:cx,cy,r` or `EXPR:<x/y expression>` (mm) |
 | `--net-region NET=SPEC\|SPEC` | empty | per-net region list; replaces the global `--region` for that net. Shapes are separated by `\|` (a POLY uses `;` between points) |
 | `--direction SPEC` | all 8 | allowed 45-degree track directions. `0,45,90` or `F.Cu:0,90;In1.Cu:90`; 0=E, 45=SE, 90=S, 135=SW, 180=W, 225=NW, 270=N, 315=NE. Vias/layer changes are not restricted |
@@ -115,9 +122,14 @@ supported cleanup is a second, routing-free pass over the refilled board:
 
 ```
 openpda-route --board refilled.kicad_pcb --output cleaned.kicad_pcb \
-  --phase signals --report cleaned.json \
-  --passes 0 --no-stitch --cycles 1 --clearance ... --track-width ...
+  --prune-only --report cleaned.json --clearance ... --track-width ...
 ```
+
+`--prune-only` cleans every net, or only the nets specified by `--nets`. It
+honours KiCad locks and explicit UUID protection. A scoped routing or cleanup
+run adds a `copper_edits` array to `--report`, with UUIDs, nets and replacement
+relationships. With an explicit copper-to-hole minimum, the report records
+that rule and any final audit violations, including the drill UUID and position.
 
 This reads the real fill, runs the per-net prune, and writes only pieces that
 keep every pad's reachable pad set and same-net plane set in **both** the
@@ -221,6 +233,8 @@ strictly reduce the open count, so it cannot make a board worse.
 | flag | default | meaning |
 |---|---|---|
 | `--plan` | off | enable the planner for one round |
+| `--plan-topology` | off | enable the obstacle and layer topology planner |
+| `--plan-connected` | off | enable topology planning with connected in-tile fine components and copper reservation |
 | `--plan-rounds N` | 1 | outer rounds; each re-generates candidates from the current board |
 | `--plan-candidates N` | 4 | candidate paths kept per failing connection |
 | `--plan-nets N` | 32 | failing connections examined per round |
@@ -229,23 +243,105 @@ strictly reduce the open count, so it cannot make a board worse.
 | `--plan-lambda F` | 0.6 | objective price of ripping one existing item |
 | `--plan-legal-only` | off | non-destructive candidates only |
 | `--plan-no-corridor` | off | diagnostic: full-board candidates only |
+| `--plan-corridor-only` | off | diagnostic: corridor candidates only, requires topology planning |
+| `--protect-last-outlet` | off | veto a topology or group repair that closes an unresolved nearby pad's last sampled top-side escape |
 | `--plan-strict-via` | off | candidate vias must pass the conservative via mask |
 | `--plan-probe FILE` | none | write the residual classification and do not plan |
 
 `OPENPDA_PLAN_DEBUG=1` prints, per failing connection, how many variants were
 tried and why they were dropped. It is a developer diagnostic, not a flag.
 
-`--plan-probe` classifies every failing connection on the *current* board:
-`legal` = a path exists with foreign copper as a wall, `ripped` = only a path
-through existing copper (with the number of items it would displace),
-`blocked` = no path at all. It uses the same raster, via keepout and layer masks
-as the search, so it is the honest ceiling for any planner on that board. The
-probe is written as JSON and is also the input of `bench/plan_eval.py`.
+`--plan-probe` reports the legacy planner's result for the nearest open pair of
+each net at the plan stage. The JSON classes are `legal` for a path found with
+foreign copper treated as a wall, `ripped` for a candidate that would displace
+existing copper, and `blocked` when those attempts fail. `bench/plan_eval.py`
+consumes this report.
 
 Measured on the 4-layer OLIMEX board: `--plan` closes one connection
 (32 -> 31 with `--gpu`), the 2-layer reference is unchanged, and the probe shows
 24 of the 25 remaining failures have no path at all even when ripping is
 allowed. See `PLAN_GLOBAL.md` §9 for the gate results.
+
+### Read-only residual topology diagnosis
+
+| flag | default | meaning |
+|---|---|---|
+| `--topology-probe FILE` | none | analyse the input snapshot and write a standalone JSON report |
+| `--topology-max-cells N` | unlimited | cap the total settled cells across both reachability models |
+
+~~~powershell
+openpda-route --board input.kicad_pcb --topology-probe residual.json --nets "A,B" --no-rip
+openpda-route --board input.kicad_pcb --output candidate.kicad_pcb --report route.json `
+  --passes 0 --no-stitch --no-prune --plan-topology --plan-candidates 8 --plan-rounds 4 --no-rip
+~~~
+
+The probe honours the selected phase, nets, routing regions, layers,
+directions and via enablement. To compare an authorised rip scenario on
+signals, use `--rip-signals` with `--rip-nets` and optionally `--edit-copper`.
+The fixed-only raster rebuild removes eligible foreign copper, preserving the
+probed net, pads, holes, locked objects and the rest of the input. The
+command takes one track width and writes only the JSON file.
+
+The report gives each open pad-cluster pair a current-raster and fixed-only
+reach status. `WALLED` means both permitted path orientations are unreachable
+in the completed fixed-only raster. `CUT_OVERFULL` includes an axis-aligned
+grid separator whose mandatory distinct-net crossings exceed the upper bound
+on track slots in the reported layer subset. `CONGESTION` means the
+fixed-only raster has a path and the scan found no overfull cut for this
+pair. The current-raster status shows whether removing authorised copper
+changed reachability. A reachable raster path can still fail exact geometry.
+`BUDGET`, `UNKNOWN` and `UNSUPPORTED` distinguish capped floods, unrepresented
+endpoints or cost overflow, and models involving neckdowns, same-net fills
+or unrestricted via placement.
+
+Each cut records the absolute coordinate, contributing net names, count
+of required crossings, and the capacity and slack bound, including tight
+cuts with nonnegative slack. The bound relaxes region restrictions and
+omits already cross-cut nets from demand. It counts possible grid
+separator contacts at the minimum required centre spacing, separately in
+each layer. The scope is the configured track raster and its axis-aligned
+cuts. Off-grid routes, finer pitches, rule changes and other cut shapes
+can give different results.
+
+### Obstacle and layer planning
+
+The optional planner builds a 1 mm graph of transitions observed in the
+fine raster. It explores alternate corridors using occupancy history and
+alternative via prices. Ordered obstacle-ray crossings and the sequence of
+via tiles identify the coarse classes. The fine field searches inside each
+selected corridor with a separate via-site mask and checks its resulting
+signature. Whole-board fine candidates are considered as well.
+
+`--plan-connected` contracts mutually reachable fine cells within each
+tile. Real directed moves join the components, including one-way moves
+within a tile. Previously generated foreign copper can be reserved in the
+search raster before generating a new net's alternatives. Geometry still
+checks the final candidate. Topology selection prices a physical branch
+as `0.25 + length_mm / 10 + 0.25 * lost_pad_pairs` before applying
+`--plan-lambda`. A bounded search on a board copy also looks for a legal
+replacement outside the removed branch's centreline footprint. A witness
+adds its additional length and via cost. An unresolved search adds 0.5
+and is counted separately from witnessed alternatives. Shared branches are charged once per selected batch.
+Actual removals are limited to the authorised conflicting objects.
+
+With `--plan-connected`, `--plan-no-corridor` and `--plan-corridor-only`
+isolate candidate generation for A/B comparisons. Use `--plan-cegar 0`
+to measure the generated conflict graph without writing any candidate
+copper. The topology report includes the number of cross-net candidate
+pairs alongside conflicts.
+
+`--net-order` prioritises named nets when examining cluster pairs.
+`--plan-nets` limits examined pairs per round and `--plan-candidates` limits
+retained choices per net per round. The topology stage uses a minimum via
+cost of one so the cost decreases at each traceback step. It uses the in-tree binary
+selector with clearance and drill conflicts. Exact selection can continue
+through rejected-set constraints on small instances. A commit has to
+reduce opens, preserve prior pad and pour reachability on affected nets,
+and pass exact geometry. The optional `topology` report object tracks
+examined pairs, coarse corridors, refined candidates, pairs with at least
+three candidates, realised classes and proven-optimal solves. Counts are
+over all rounds. The exactness of a solve applies to the candidates generated
+for that round.
 
 ## GPU field
 
@@ -281,6 +377,111 @@ GPU environment diagnostics (not parser flags):
 
 ## Diagnostics
 
+### Field probe
+
+```powershell
+openpda-route --board swclk-seed.kicad_pcb --field-probe diagnostics/swclk `
+  --nets /SWCLK --field-target J2.5 --field-source U1.24 --grid 0.025 `
+  --track-width 0.16 --clearance 0.157 --copper-to-hole 0.25 --no-rip --field-raw
+```
+
+| Flag | Meaning |
+|---|---|
+| `--field-probe PREFIX` | Write `PREFIX.json` and one `PREFIX-LAYER.png` per copper layer. Conflicts with board and routing-report outputs. |
+| `--field-target REF.PAD` | Seed the selected copper cluster. A pad UUID or `cluster:N` also selects a cluster. Errors list the available clusters. |
+| `--field-source REF.PAD` | Mark and query an optional source pad or cluster. An unreachable source adds a frontier and ranked blockers with coordinates, UUIDs and branch details. |
+| `--field-window X0,Y0,X1,Y1` | Inclusive calculation window in KiCad millimetres. The manifest records the actual clipped grid bounds. |
+| `--field-max-cells N` | Settle at most N cells per search. The normal time budget also applies. |
+| `--field-max-cost N` | Use a fixed color range from 0 to N. Use the same value across comparisons. |
+| `--field-raw` | Emit six-byte grid records alongside each PNG. The manifest describes state codes and overlays. |
+| `--field-vias` | Overlay raster-legal layer changes in cyan. |
+
+The probe computes the full requested window on the CPU with zero initial
+congestion history. It uses the configured width, clearance, layer and direction
+masks, region, and via and rip costs. An exhausted budget limits the field to
+settled values and labels other passable cells as pending. Distances, overflow,
+fixed cells, rule masks, soft copper and unreachable cells have distinct states.
+The full raster is limited to 24 million layer-cells, and each PNG to 8192
+pixels per axis and 8 million pixels total. Every pixel represents one cell
+center, with columns increasing along +X and rows increasing along +Y.
+
+### Mixed-grid search
+
+```powershell
+openpda-route --board swclk-seed.kicad_pcb --output swclk-mixed.kicad_pcb `
+  --nets /SWCLK --grid 0.05 --mixed-window 26,14,31,19 --report swclk-mixed.json `
+  --no-rip --track-width 0.16 --clearance 0.157 --copper-to-hole 0.25 --via-cost 85
+```
+
+`--mixed-window X0,Y0,X1,Y1` enables additive routing between two pad clusters on
+one net. The window uses KiCad coordinates aligned to the coarse raster. The
+interior has half the coarse pitch and the exterior uses the configured grid.
+Coincident seam cells connect on the same copper layer. The coarse step cost
+is doubled to match physical fine-grid distance and a via is charged once.
+The report includes settled cells per raster, seam positions, cost and outcome.
+Geometry and reachability gates run before the output board is written.
+
+`--fewest-turns` breaks equal-cost ties on the mixed graph by minimizing bends
+and then single-step runs. The traceback has a budget and its copper goes
+through the same candidate checks. The report records the number of bends and
+whether the tie search completed.
+
+`--auto-refine` uses the same single-net additive entry as `--mixed-window`.
+It locates open pad clusters, prioritises dense pad neighbourhoods and
+tries aligned local windows within the configured time budget. The report
+shows the selected window and verified coarse-to-fine seams.
+
+### Group repair and path measurement
+
+```powershell
+openpda-route --board input.kicad_pcb --repair-group group.plan `
+  --group-report group.json --output candidate.kicad_pcb --copper-to-hole 0.25
+```
+
+`--repair-group PLAN` reads one directive per line and ignores comments after
+`#`. `--group-report JSON` records the proposed changes, length tolerances,
+occupancy metrics and decision. Omit the board output for measurements and
+candidate inspection. Plan directives are:
+
+| Directive | Meaning |
+|---|---|
+| `via-length MM` | Total full-stack barrel length for the distance metric. Required for path measurement. |
+| `path NAME EXTRA_MM FROM TO [FROM TO …]` | Sum the shortest connected centreline paths between each same-net pad pair, plus a fixed allowance for component spans. Each endpoint is a reference and pad number, or a pad UUID. |
+| `spread NAME MAX_MM PATH PATH […]` | Require the longest minus shortest of the selected paths to fit the limit. Two paths express a P/N tolerance. |
+| `preserve PATH` | Freeze every input copper object used on that endpoint path. |
+| `scan` and `max-bridge MM` | List unbranched bottom bridges up to the given length, default 3 mm. |
+| `lift VIA_UUID` | Lift the unbranched bottom bridge terminating at the via, preserving its widths. |
+| `reroute UUID` | Stage removal of an authorised object and route its net on the candidate. Several directives form one transaction. Use the routing region to bound repairs. |
+| `auto-reroute` | Stage the objects expressly listed in `--edit-copper` and route the open `--nets` together with the affected authorised nets. Both arguments are required. |
+| `escape-via PAD E\|W\|N\|S FIRST_MM LAST_MM STEP_MM` | Sample legal top-side leads and via centres outward from an authorised pad. Multiple directives are tried jointly within the time budget. |
+| `detour` | Try a local re-route when the direct lift has no admissible candidate. |
+| `connect NET` | Add a target net to the same repair transaction without removing its tracks. |
+| `corridor NAME RECT:X0,Y0,X1,Y1` | Run a named global-region trial. Supply several to compare candidates. |
+| `underpass UUID FROM_MM TO_MM` | Move an interior interval of a top-layer segment to B.Cu. Distances are along the input segment from its start. The two via centres, bends and all replacements go through the group gate. |
+| `outlet NAME PAD RECT:X0,Y0,X1,Y1 X,Y [X,Y …]` | Probe nominated F.Cu exits from a pad on the frozen input and staged boards. A proposal that closes the pad's last reachable exit is rejected. The report compares costs inside the window. |
+| `ground-via-purpose PURPOSE UUID` | Classify a GND via by its existing UUID as `decoupling-return`, `interface-discharge` or `plane-stitching`. Other vias remain `unclassified`. |
+| `reuse-fit TRANSFORM PREFIX_MM FROM_A TO_A FROM_B TO_B UUID…` | Copy a legal connected prefix anchored at TO_A, then finish the target net with the fine router. The far endpoint is validated in the final path check. |
+| `reuse ORIENTATION SRC1 DST1 SRC2 DST2 UUID [UUID …]` | Copy an existing copper pattern by an explicitly mapped pair of pads. Orientations are R0, R90, R180, R270, MX, MY, MD and MA. All target geometry, connectivity and path limits apply. |
+| `reference-plane NET LAYER` | On a single refilled board, report where each measured path projects onto gaps in the selected filled plane. |
+| `return-corridor NAME PATH FROM TO MAX_MM [LAYER,LAYER]` | Measure the smallest sampled half-width around a signal projection that connects two real pads on the reference net. Uses stored fill, actual same-net copper and real plated transitions. Exports bottleneck coordinates and a PNG per reference layer. |
+
+A candidate is written only after preserving pad and stored-plane reachability,
+meeting the path limits, passing exact geometry checks and improving connectivity,
+via count or bottom-layer length. `--group-comparison` lets the caller write
+a legal alternative to a separate comparison file when the footprint metrics
+do not improve. Run KiCad refill and DRC on the candidate copy.
+The plane projection reports sampled geometric coverage from stored filled
+polygons. Use separately refilled copies to compare the input and candidate.
+
+The group report includes `before_longest_bottom_path_mm` and
+`after_longest_bottom_path_mm`. These are the largest shortest centreline
+paths across connected B.Cu points, so side branches at a tee do not
+inflate the length. Ground via purpose counts record the supplied annotations
+before and after the trial. With `--protect-last-outlet`, equal-open
+candidates are compared by the number of lost local outlets and by positive
+detour cost on surviving outlets. Adjacent reachable perimeter cells count
+as one outlet arc.
+
 | flag | default | meaning |
 |---|---|---|
 | `--verbose` | off | per-pass and per-commit logging on stderr |
@@ -290,6 +491,22 @@ GPU environment diagnostics (not parser flags):
 | `--help`, `-h` | — | print the short usage and exit 2 |
 
 ## Report JSON
+
+`bench/routing_genetic.py` runs bounded adaptive routing experiments on N32
+project copies. Its JSON config supplies `nets`, optional `grid`, `width` and
+`via_cost`, plus optional `channels` mapping each net to a list of
+`{"region": "...", "layers": "..."}` alternatives. `repairs` contains
+`{"nets": [...], "uids": [...]}` authorised sets. Optional `path_plan` is a
+read-only `via-length`, `path` and `spread` plan relative to the config file.
+Disconnected paths or a failed spread veto the candidate even when KiCad
+passes. Every accepted result
+preserves copper outside its edit allowance and passes the comparative
+KiCad refill, DRC and schematic parity gate. The summary includes the
+fixed baseline, generation leaders, all trials and the selected board.
+Within a search, trials share one project snapshot and KiCad configuration.
+Identical board bytes reuse the native DRC report. The summary's `drc_runs`
+includes the input check, and `drc_reused` counts trial cache hits. Each
+trial retains its own report, copper-authorisation check and configured path gate.
 
 Top-level keys: `board`, `output`, `router`, `backend`, `phase`,
 `rules{grid_mm,clearance_mm}`, `passes`, `routes`, `ripped_items`, `rollbacks`,

@@ -19,6 +19,7 @@ param(
   [string]$OutDir = "build/clang-tests",
   [switch]$SkipLto,
   [string]$Only = "",
+  [string]$Board = "",
   [switch]$NoRun,
   [string]$Cpu = "",
   [string]$ClangRoot = "",
@@ -44,6 +45,14 @@ if ($tc.Builtins) { $builtins = @($tc.Builtins) }
 
 $objDir = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+if ($Board) {
+  $Board = (Resolve-Path -LiteralPath $Board).Path
+} else {
+  $n32Board = Join-Path $root "tests/n32/N32-Control-RevF/N32-Control.kicad_pcb"
+  if (Test-Path -LiteralPath $n32Board) { $Board = $n32Board }
+}
+$env:TEMP = (New-Item -ItemType Directory -Force -Path (Join-Path $objDir "temp")).FullName
+$env:TMP = $env:TEMP
 
 $flags = @(
   "/std:c++latest", "/O2", "/MT", "/EHsc"
@@ -53,9 +62,9 @@ $flags = @(
 if (-not $SkipLto) { $flags += "-flto" }
 
 $core = @("geom", "raster", "field_cpu", "field_gpu", "planner", "select",
-          "router", "kicad", "zone", "region")
+          "router", "kicad", "zone", "region", "stage5", "repair", "local", "quality")
 $tests = @("geom", "kicad", "raster", "field_gpu", "select", "planner",
-           "router", "region")
+           "router", "region", "quality")
 if ($Only) { $tests = @($Only) }
 
 function Invoke-Clang([string[]]$clangFlags, [string]$out) {
@@ -85,7 +94,7 @@ foreach ($t in $tests) {
   if ($LASTEXITCODE -ne 0) { throw "link failed: test_$t" }
   if (-not $NoRun) {
     Write-Host "run test_$t"
-    & $exe
+    if ($t -eq "kicad" -and $Board) { & $exe $Board } else { & $exe }
     # 2 is the "this machine cannot run it" code (test_field_gpu without a GPU
     # or without NVRTC); it is a skip, not a failure.
     if ($LASTEXITCODE -eq 2) {

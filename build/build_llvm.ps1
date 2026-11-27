@@ -6,6 +6,9 @@
 #                                   [-SdkRoot <sdk>] [-SdkVersion <ver>]
 #                                   [-ExtraCflags <flag>,...]
 #
+# PGO training uses STM32 and Hades by default. -TrainN32 selects the N32
+# functional workload. -TrainMixed includes both workloads in one profile.
+#
 # Uses the Visual Studio BuildTools C++ headers/libs and the Windows SDK, then
 # clang-cl + lld-link.  Stage 1 is instrumented, stage 2 is profile-use with LTO.
 #
@@ -17,6 +20,8 @@ param(
   [string]$Out = "build/openpda-route-llvm.exe",
   [string]$ObjDir = "build_llvm",
   [string]$Profile = "",
+  [switch]$TrainN32,
+  [switch]$TrainMixed,
   [switch]$SkipPgo,
   [string]$Cpu = "",
   [string]$ClangRoot = "",
@@ -48,7 +53,7 @@ Get-ChildItem $prof -Filter *.profraw -ErrorAction SilentlyContinue | Remove-Ite
 
 $defs = @(
   "geom", "raster", "field_cpu", "field_gpu", "planner", "select",
-  "router", "kicad", "zone", "region", "main"
+  "router", "kicad", "zone", "region", "stage5", "repair", "local", "quality", "main"
 )
 $flags = @(
   "/std:c++latest", "/O2", "/MT", "/EHsc"
@@ -104,6 +109,13 @@ Compile-All $genFlags (Join-Path $obj "openpda-route-gen.exe")
 Write-Host "== stage 2: training =="
 $env:LLVM_PROFILE_FILE = Join-Path $prof "%p.profraw"
 $gen = Join-Path $obj "openpda-route-gen.exe"
+if ($TrainN32 -or $TrainMixed) {
+  $n32Python = Join-Path $root ".venv/Scripts/python.exe"
+  if (-not (Test-Path -LiteralPath $n32Python)) { $n32Python = "python" }
+  & $n32Python (Join-Path $root "bench/train_n32_pgo.py") $gen (Join-Path $obj "n32_training")
+  if ($LASTEXITCODE -ne 0) { throw "N32 PGO workload failed: $LASTEXITCODE" }
+}
+if (-not $TrainN32 -or $TrainMixed) {
 # Train on the two pinned benchmark boards, not %TEMP% copies.  The budgets are
 # deliberately generous: an instrumented run is ~7x slower, and a budget that
 # cuts a training run short makes the profile (and the PGO code layout) depend
@@ -138,6 +150,7 @@ $train += ,(@("--board", $stm_board, "--output", "$tmp/r.kicad_pcb", "--phase", 
 foreach ($run in $train) {
   & $gen @run | Out-Null
   if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { throw "training run failed: $LASTEXITCODE" }
+}
 }
 
 $raw = @(Get-ChildItem $prof -Filter *.profraw -ErrorAction SilentlyContinue)

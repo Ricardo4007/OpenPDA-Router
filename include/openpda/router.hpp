@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "openpda/core.hpp"
+#include "openpda/field.hpp"
 #include "openpda/region.hpp"
 
 namespace openpda {
@@ -16,6 +17,9 @@ namespace openpda {
 struct RouteOptions {
   std::string phase = "signals";     ///< "signals" | "gnd"
   std::vector<std::string> only_nets;///< empty = every net of the phase
+  std::vector<std::uint32_t> rip_nets;///< explicit additional nets allowed to yield
+  std::vector<std::uint32_t> edit_uids;///< when non-empty, restrict edits to these original objects
+  bool prune_only = false;          ///< explicit cleanup of all nets, or the selected scope
   /// Purpose-based routing order: these nets are routed first, in this order;
   /// the rest keep the difficulty order.  Unlike `only_nets` it does not split
   /// the run into phases, so one grid and one congestion history are shared.
@@ -39,6 +43,7 @@ struct RouteOptions {
   /// the pass loop has stalled.  Closes short leftovers the guard could
   /// not accept as a commit.
   bool stitch = true;
+  bool stitch_source_proof = false;
   /// Remove dangling stubs and idle vias after the passes.  Connectivity
   /// neutral by construction, but a bug here silently costs connections, so it
   /// can be switched off to tell the two apart.
@@ -53,6 +58,7 @@ struct RouteOptions {
   double time_budget_s = 1800.0;
   std::uint32_t rip_pen = 60;        ///< base rip penalty, in cost units
   std::uint32_t via_cost = kCostVia;
+  std::array<std::uint16_t, kMaxLayers> layer_costs = kUnitLayerCosts;
   /// Multiply the congestion history by this at the start of every pass after
   /// the first.  1.0 keeps the old monotone behaviour; 0.85 lets a cell that
   /// was contested early become usable again (PathFinder/TritonRoute decay).
@@ -115,6 +121,10 @@ struct RouteOptions {
   double plan_lambda = 0.6;    ///< price of one ripped existing item
   bool plan_legal_only = false;///< only non-destructive candidates
   bool plan_no_corridor = false;///< diagnostic: full-board candidates only
+  bool plan_corridor_only = false;///< diagnostic: portal corridors only
+  bool plan_topology = false;   ///< search distinct obstacle and layer corridors
+  bool plan_connected = false;  ///< require a path through tile-local components
+  bool protect_last_outlet = false;  ///< preserve top-side escapes from adjacent unresolved pads
   /// Candidate generation may place a via on foreign *soft* copper, because a
   /// candidate is exact-scanned before it is ever committed: the scan either
   /// rips that copper or drops the candidate.  This is not used by the pass
@@ -194,6 +204,18 @@ struct RouteStats {
   std::uint64_t plan_conflicts = 0;
   double plan_seconds = 0.0;
   double plan_objective = 0.0;  ///< last selection's value (connections - rips - vias)
+  std::uint64_t topology_corridors = 0;
+  std::uint64_t topology_candidates = 0;
+  std::uint64_t topology_connections = 0;
+  std::uint64_t topology_examined = 0;
+  std::uint64_t topology_classes = 0;
+  std::uint64_t topology_three_candidates = 0;
+  std::uint64_t topology_exact_solves = 0;
+  std::uint64_t topology_cross_pairs = 0;
+  std::uint64_t topology_branch_alternates = 0;
+  std::uint64_t topology_branch_unresolved = 0;
+  std::uint64_t topology_outlet_loss = 0;
+  std::uint64_t topology_outlet_detour = 0;
   int passes = 0;
   /// Total wall time of this `route()` call, nested cycle sub-runs included.
   double seconds = 0.0;
@@ -255,6 +277,56 @@ struct RouteStats {
 /// are appended with `legacy == false`.  Throws std::runtime_error on a
 /// configuration the router cannot honour.
 RouteStats route(Board& board, const Rules& rules, const RouteOptions& options);
+
+enum class ProbeCell : std::uint8_t { Unreachable, Distance, Pending, Overflow, Fixed, Masked, Soft };
+
+struct ProbeBlocker {
+  std::uint32_t item = 0;
+  Pt at{};
+  int layer = 0;
+  bool via = false;
+  bool protected_copper = false;
+  std::vector<std::uint32_t> branch;
+  std::vector<std::string> boundary_pads;
+  std::vector<std::string> affected_pads;
+  std::uint64_t lost_pad_pairs = 0;
+  double branch_mm = 0;
+  double branch_price = 0;
+  bool branch_protected = false;
+};
+
+struct FieldProbe {
+  Rect window{1, 1, 0, 0};     ///< internal board coordinates
+  int x0 = 0, y0 = 0, width = 0, height = 0;
+  std::vector<ProbeCell> state; ///< window-local, layer-major
+  std::vector<std::uint32_t> costs;
+  std::vector<std::uint8_t> marks; ///< bit 0 seed, bit 1 source, bit 2 via, bit 3 source frontier
+  std::vector<std::string> clusters;
+  std::string target, source;
+  std::vector<ProbeBlocker> blockers;
+  std::uint64_t frontier_cells = 0;
+  std::uint32_t source_cost = kDistInf;
+  std::uint8_t layers = 0;
+  std::array<std::uint8_t, kMaxLayers> directions{};
+  FieldStats stats;
+  bool source_capped = false;
+  bool source_in_window = false;
+  bool source_overflow = false;
+};
+
+[[nodiscard]] FieldProbe probe_field(const Board& board, const Rules& rules,
+                                     const RouteOptions& options, std::uint32_t net,
+                                     const std::string& target, const std::string& source,
+                                     Rect window, std::uint64_t max_cells);
+
+/// Read-only residual diagnosis in the configured routing raster.
+[[nodiscard]] std::string probe_topology(const Board& board, const Rules& rules,
+                                        const RouteOptions& options, std::uint64_t max_cells);
+
+/// Check that the candidate preserves the original pad and pour reachability.
+[[nodiscard]] bool preserves_connections(const Board& original, const Board& candidate,
+                                         const Rules& rules, const RouteOptions& options,
+                                         std::span<const std::uint32_t> nets, bool* improved = nullptr);
 
 /// C4: the incumbent's comparand.  `open` is the first key, which is why the
 /// pass loop may record only the open count of a better snapshot mid-pass and

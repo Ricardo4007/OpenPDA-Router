@@ -14,6 +14,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -23,6 +24,16 @@
 namespace openpda {
 
 inline constexpr std::uint32_t kDistInf = 0xFFFFFFFFu;
+
+enum class FieldCell : std::uint8_t { Unseen, Settled, OverflowQueued, Overflow };
+
+struct FieldLimit {
+  std::span<FieldCell> state;
+  std::uint64_t max_settled = 0;  ///< zero = no cell cap
+  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+};
+
+inline constexpr std::array<std::uint16_t, kMaxLayers> kUnitLayerCosts{1, 1, 1, 1, 1, 1, 1, 1};
 
 struct FieldSpec {
   const Grid* grid = nullptr;
@@ -48,6 +59,8 @@ struct FieldSpec {
   /// the coarse planner.  A zero cell is unreachable; the GPU backend declines
   /// such a field so the CPU path applies it.  `nullptr` = whole board.
   const std::uint8_t* allow = nullptr;
+  /// Optional N-byte mask of permitted via sites, used by coarse topology.
+  const std::uint8_t* via_allow = nullptr;
   /// Restrict the computation to this rectangle (clamped to the board).  The
   /// default is deliberately degenerate-invalid: a zero-sized rectangle is a
   /// legitimate 1-cell window, so it cannot be used as the "whole board" mark.
@@ -66,6 +79,8 @@ struct FieldSpec {
   /// for the minimum, so the chosen cell and the trace-back are unchanged.
   /// Empty means "compute the full field" (the GPU backend always does).
   std::span<const std::int32_t> sources;
+  std::array<std::uint16_t, kMaxLayers> layer_costs = kUnitLayerCosts;
+  FieldLimit* diagnostics = nullptr;
 };
 
 struct FieldStats {
@@ -92,7 +107,13 @@ struct FieldStats {
   /// after this level.  Never set for a field that reached a source (no early
   /// stop is allowed to hide part of the component).
   bool sealed = false;
+  bool capped = false;            ///< diagnostic stopped on a cell or time budget
 };
+
+/// True only if a bounded source-side walk exhausts a component disjoint
+/// from every target. A false result requires the ordinary field search.
+[[nodiscard]] bool source_component_excludes_targets(
+    const FieldSpec& spec, std::span<const std::int32_t> targets);
 
 /// Fills `dist` (L*N entries) with the exact cost from the nearest target, and
 /// kDistInf where the target is unreachable.  Target cells must be free for the

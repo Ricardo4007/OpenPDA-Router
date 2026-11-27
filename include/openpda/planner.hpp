@@ -63,14 +63,44 @@ void coarse_of_cells(const CoarseGrid& cg, const Grid& grid,
 struct CoarsePath {
   std::vector<int> cells;   ///< coarse indices, source first
   std::uint32_t cost = 0;
+  std::vector<int> components;
 };
+
+/// Directed transitions observed in the fine raster. Only mutually reachable
+/// fine cells are contracted. Separate components may occupy the same tile.
+struct PortalGrid {
+  CoarseGrid coarse;
+  std::vector<std::uint8_t> moves;
+  std::vector<std::uint8_t> vias;
+  std::vector<int> obstacle_anchors;  ///< bounded blocked tile components, by layer
+  std::vector<int> component_at;
+  std::vector<int> tile_of;
+  std::vector<std::vector<int>> edges;
+};
+
+[[nodiscard]] PortalGrid make_portals(const Grid& grid, const Rules& rules,
+                                     std::span<const std::uint8_t> passable,
+                                     std::span<const std::uint8_t> via_sites,
+                                     const std::array<std::uint8_t, kMaxLayers>& directions,
+                                     bool connected = true);
+
+[[nodiscard]] bool portal_route(const PortalGrid& portals, std::span<const int> sources,
+                                std::span<const int> targets, std::uint32_t via_cost,
+                                const std::array<std::uint16_t, kMaxLayers>& layer_costs,
+                                CoarsePath& out);
+
+/// Ordered ray crossings (inverse crossings cancel) and via tiles of a path.
+[[nodiscard]] std::vector<int> topology_signature(const PortalGrid& portals,
+                                                   std::span<const int> cells);
 
 /// Cheapest coarse route between two sets.  Congestion is charged from `hist`
 /// and `usage`, so routing the connections one after another spreads them out.
 /// Returns false when no route exists on the allowed layers.
 [[nodiscard]] bool coarse_route(const CoarseGrid& cg, std::span<const int> sources,
                                 std::span<const int> targets, std::uint8_t allowed_layers,
-                                std::uint32_t via_cost, CoarsePath& out);
+                                std::uint32_t via_cost, CoarsePath& out,
+                                const PortalGrid* portals = nullptr,
+                                const std::array<std::uint16_t, kMaxLayers>* layer_costs = nullptr);
 
 /// Raise `hist` along a routed path so the next connection avoids it.
 void coarse_add_history(CoarseGrid& cg, std::span<const int> cells,
@@ -81,5 +111,10 @@ void coarse_add_history(CoarseGrid& cg, std::span<const int> cells,
 /// covered completely, so the connection's own pads are reachable.
 void corridor_mask(const CoarseGrid& cg, const Grid& grid, const CoarsePath& path,
                    int radius, std::vector<std::uint8_t>& mask);
+
+/// Mark only the tiles in the selected corridor. Layer transitions are
+/// separately constrained to the chosen via tiles in the fine field.
+void portal_mask(const PortalGrid& portals, const Grid& grid, const CoarsePath& path,
+                 std::vector<std::uint8_t>& mask, std::vector<std::uint8_t>& via_mask);
 
 }  // namespace openpda

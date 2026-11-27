@@ -41,6 +41,11 @@ namespace openpda::geom {
 /// and keep `clearance()` for reporting.
 [[nodiscard]] bool clear_enough(const Item& a, const Item& b, nm need);
 
+/// Drill as a disc or an oblong capsule in the same coordinates as the copper.
+[[nodiscard]] Item drill_shape(const Item& item);
+[[nodiscard]] bool copper_hole_clear(const Item& copper, const Item& hole, nm need);
+[[nodiscard]] bool drills_clear(const Item& a, const Item& b, nm need);
+
 /// Exact point-to-polyline distance predicate.  True when the closest distance
 /// from `p` to any segment of any loop is at least `need`.
 [[nodiscard]] bool point_clear_of(std::span<const std::vector<Pt>> loops, Pt p, nm need);

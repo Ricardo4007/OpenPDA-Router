@@ -176,6 +176,8 @@ struct GridData {
   std::uint64_t guard_base_sig = 0;
   std::vector<std::uint8_t> via_ok_fixed_base;
   std::vector<std::uint8_t> pad_near_base;
+  std::array<bool, 255> protected_nets{};
+  std::vector<std::uint32_t> editable_uids;  ///< sorted allow-list; empty means unrestricted
 };
 
 struct Grid : GridData {

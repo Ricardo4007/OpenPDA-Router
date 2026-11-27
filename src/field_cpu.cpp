@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdlib>
+#include <unordered_set>
 #include <vector>
 
 #include "openpda/field.hpp"
@@ -352,6 +353,47 @@ struct SealVerdict {
 
 }  // namespace
 
+bool source_component_excludes_targets(const FieldSpec& spec,
+                                       std::span<const std::int32_t> targets) {
+  // A route in the weighted field is also a walk in this undirected
+  // supergraph. Ignore direction, window and via-site masks so a certificate
+  // remains conservative. A capped walk gives no answer.
+  const Grid& grid = *spec.grid;
+  constexpr std::size_t limit = 4096;
+  std::unordered_set<int> visited;
+  std::vector<int> queue;
+  auto visit = [&](int cell) {
+    if (passable(grid, spec, cell, cell / grid.N) && visited.insert(cell).second)
+      queue.push_back(cell);
+  };
+  for (const int source : spec.sources) {
+    if (source >= 0 && static_cast<std::size_t>(source) < grid.cells.size()) visit(source);
+    if (queue.size() > limit) return false;
+  }
+  for (std::size_t pos = 0; pos < queue.size(); ++pos) {
+    const int cell = queue[pos], rem = cell % grid.N;
+    const int x = rem % grid.W, y = rem / grid.W;
+    for (int dy = -1; dy <= 1; ++dy) {
+      if (y + dy < 0 || y + dy >= grid.H) continue;
+      for (int dx = -1; dx <= 1; ++dx)
+        if ((dx || dy) && x + dx >= 0 && x + dx < grid.W)
+          visit(cell + dy * grid.W + dx);
+    }
+    if (spec.allow_via) {
+      // Each real via uses either via_ok or an exemption that requires all
+      // layers to be free of fixed copper. Allow every such layer change.
+      bool fixed = false;
+      for (int layer = 0; layer < grid.L; ++layer)
+        fixed |= grid.cell_fixed(layer * grid.N + rem) != 0;
+      if (grid.via_ok[rem] || !fixed)
+        for (int layer = 0; layer < grid.L; ++layer) visit(layer * grid.N + rem);
+    }
+    if (queue.size() > limit) return false;
+  }
+  return std::none_of(targets.begin(), targets.end(),
+                      [&](int t) { return visited.contains(t); });
+}
+
 bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targets,
                        std::uint32_t* dist, FieldStats* stats) {
   const auto t0 = Clock::now();
@@ -469,6 +511,8 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
   }
 
   std::uint64_t relaxations = 0;
+  const auto* diagnostics = spec.diagnostics;
+  bool capped = false;
   const std::uint8_t net = spec.net;
   const std::uint32_t rip = spec.rip_pen;
   // Hoist the bitset pointer out of the pop loop: a `thread_local` vector
@@ -484,6 +528,15 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
     // source scan and trace-back see exactly the same result as a full field.
     if (best_src != kDistInf && d > best_src) break;
     if (d > dist[u]) continue;
+    if (diagnostics) {
+      if ((diagnostics->max_settled && relaxations >= diagnostics->max_settled) ||
+          ((relaxations & 1023u) == 0 &&
+           std::chrono::steady_clock::now() >= diagnostics->deadline)) {
+        capped = true;
+        break;
+      }
+      diagnostics->state[u] = d == kDistInf ? FieldCell::Overflow : FieldCell::Settled;
+    }
     ++relaxations;
 
     // `fast_div` returns the quotient: `rem / W` is the row, `rem % W` the column.
@@ -502,6 +555,7 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
 
     const int row_base = layer * N + uy * W;
     const bool all_dirs = spec.layer_dirs[static_cast<std::size_t>(layer)] == kAllDirections;
+    const std::uint32_t layer_cost = spec.layer_costs[layer];
 
 
     // One pass over the cell: layer mask, occupancy and entry price together.
@@ -509,6 +563,11 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
     // `occ` for the entry cost, i.e. two extra random loads per edge.
     auto relax = [&](int v, int vlayer, std::uint32_t w, int dx, int dy) {
       if (v < 0 || v >= plane) return;
+      const std::uint32_t step = vlayer == layer ? w * layer_cost : w;
+      const std::uint64_t lower_bound = static_cast<std::uint64_t>(d) + step;
+      // All entry penalties are nonnegative. Diagnostics must still record
+      // overflow even when the stored distance is the infinity sentinel.
+      if (!diagnostics && dist[v] <= lower_bound) return;
       // The field is solved backwards from the targets: relaxing u -> v is the
       // same move as travelling v -> u.  Gate on the travel direction, which is
       // what the trace-back checks; using (dx,dy) here enforced the negated mask
@@ -531,8 +590,14 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
       // Saturate instead of wrapping: a huge `--rip-pen` used to turn the
       // penalty into a tiny number and made the router rip a wall it was told
       // to avoid.
-      const std::uint64_t nd64 = static_cast<std::uint64_t>(d) + w + entry;
-      if (nd64 >= kDistInf) return;
+      const std::uint64_t nd64 = lower_bound + entry;
+      if (nd64 >= kDistInf) {
+        if (diagnostics && dist[v] == kDistInf && diagnostics->state[v] == FieldCell::Unseen) {
+          diagnostics->state[v] = FieldCell::OverflowQueued;
+          heap.push(kDistInf, v);
+        }
+        return;
+      }
       const std::uint32_t nd = static_cast<std::uint32_t>(nd64);
       if (nd < dist[v]) {
         dist[v] = nd;
@@ -584,7 +649,8 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
     }
     const bool own_here = any_own && !any_fixed && g.via_ok_fixed[rem];
     const bool soft_foreign = spec.permissive_via && !any_fixed;
-    if (spec.allow_via && (g.via_ok[rem] || own_here || soft_foreign) &&
+    if (spec.allow_via && (!spec.via_allow || spec.via_allow[rem]) &&
+        (g.via_ok[rem] || own_here || soft_foreign) &&
         !any_conflict && ux >= x0 && ux <= x1 && uy >= y0 && uy <= y1) {
       // A through via offers one edge to every other copper layer.
       for (int other = 0; other < L; ++other) {
@@ -597,6 +663,7 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
 
   if (stats) {
     stats->relaxations += relaxations;
+    stats->capped = capped;
     stats->ms = ms_since(t0);
     stats->gpu = false;
     stats->early_stopped = best_src != kDistInf;
@@ -652,7 +719,7 @@ namespace {
         best = std::min(best, dv + w + entry);
       }
     }
-    if (spec.allow_via) {
+    if (spec.allow_via && (!spec.via_allow || spec.via_allow[rem])) {
       // Mirror `compute_field_cpu`: a net-owned copper cell may hold a via when
       // no fixed pad/hole is there.  Using `via_ok` alone rejected the CPU's
       // own-copper bridge and made the GPU field look unsound.
@@ -750,7 +817,8 @@ void compute_field(const FieldSpec& spec, std::span<const std::int32_t> targets,
   // or the own-copper via exemption.  Declining those fields is correct (the
   // CPU computes them); letting the GPU price a forbidden layer was not.
   const bool gpu_supports_case =
-      spec.allowed_layers == 0xFF && !spec.permissive_via &&
+      spec.allowed_layers == 0xFF && !spec.permissive_via && !spec.diagnostics && !spec.via_allow &&
+      spec.layer_costs == kUnitLayerCosts &&
       std::all_of(spec.layer_dirs.begin(), spec.layer_dirs.end(),
                   [](std::uint8_t v) { return v == 0xFF; });
   const bool field_dbg = std::getenv("OPENPDA_FIELD_DEBUG") != nullptr;
@@ -776,6 +844,7 @@ void compute_field(const FieldSpec& spec, std::span<const std::int32_t> targets,
     }
   }
   compute_field_cpu(spec, targets, dist, stats);
+  if (spec.diagnostics) return;
   // B2: same certificate on the CPU field.  The certificate itself is cold: it
   // walks the source/target lists and, only when no source was reached, the
   // window perimeter.  This is also why `compute_field_cpu` keeps its original

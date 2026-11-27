@@ -1,45 +1,68 @@
 # Router artifact manifest
 
-Updated: 2026-11-20 (cleanup: scratch binaries, object dirs and retired GCC
-tooling removed; the delivery was retrained on the cleaned source and the
-manifest below is current).  `build/` is gitignored; this file is the
-durable record of which binary is the delivery and what produced it.  The
-delivery binary, the frozen profile and the benchmark boards are local inputs
-and are not tracked by git, so the hashes below describe the owner's copy.
+Updated 2026-11-27. The executable, frozen profile and board fixtures are
+local files. The manifest records the hashes used for this delivery.
 
 ## Current delivery
 
-- File: `build/openpda-route.exe`
-- SHA-256: `DF5EC1D46B743D3E543915CA63BB56A8A186BB56FCB95178399C6CA6EE23C2E6`
-- Build: Clang 23.1.5 `clang-cl /std:c++latest /O2 /MT /EHsc /arch:AVX2 -flto`
-  plus PGO, via
-  `pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-clean.profdata -Out build/openpda-route-final.exe -ObjDir build_llvm_final`
-  (the result was copied to `openpda-route.exe`).  The frozen profile is
-  `profiles/openpda-clean.profdata`, SHA-256
-  `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`
-  (retrained on the cleaned Batch 1-3 + A3 source, pinned STM32/Hades,
-  `--threads 1`).
-  Linking uses `/Brepro`; with a frozen profile two builds are byte-identical,
-  and a `-SkipPgo` build is also byte-identical across object directories.
-  The compiler embeds the source path, so a build from a different checkout
-  location has a different SHA even with the same profile; compare binaries
-  built from the same checkout, not across copies of the tree.
-- Contents: E0 GPU window parity, E1 instrumentation, A1 fast division,
-  C1 cluster spatial index, B1 wasted-precompute skip, E4 retrained profile,
-  B2 certified sealed-window termination, A7 single dist fill, A5 source
-  bitset, B4 zero-pass stop, C7 pad-flag cache, C8 score scratch,
-  A6 heap pool, A8 seal-certificate coordinates, C4 deferred incumbent score,
-  C2 append-only index, C3 per-item cell cache, C6 cached pad guard base,
-  A3 packed 32-bit cell record, plus the 2026-11-20 cleanup and the
-  `make_grid` layer-cell overflow guard.  Kernel/cubin unchanged.
-- Source: router source hash
-  `E08FDCE43DFC8670F7A1CF5816B64CF28C28830D20E9C6CB52CD22390AB62B6A`
-  (sha256 over `src/*.{cpp,hpp,inc,cu}` and `include/**/*.hpp`; the hash now
-  uses the split project's relative paths).
-- Gate: full Clang suite green under LTO
-  (`build/clang-tests-clean-lto`) and the no-LTO diagnostic profile
-  (`build/clang-tests-clean-diag`); CLI-doc check exit 0; exact STM32/Hades
-  board hashes.
+- Executable `build/openpda-route.exe`, SHA-256
+  `F4531B7DB0447996CD5E754A28D739C88B6B5589F6F1C13451ED001C9303B4BA`.
+- Frozen profile `profiles/openpda-field-mixed.profdata`, SHA-256
+  `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE`.
+  Training combined the N32 functional workload with STM32 and Hades.
+- Source hash `ACCBB59FFBBB1852BE9E595F5F946E336B654886E7453BD6F02B040EB3F58B19`.
+  Clang 23.1.5 `clang-cl /O2 /MT /arch:AVX2 -flto`. Rebuild from the frozen
+  profile with the command below. Two independent builds reproduced the executable.
+- Default mode preserved every stable board hash and non-timing report field.
+  The optional `--stitch-source-proof` preserved the same boards and outcomes
+  and reduced field-work counters where the proof succeeded. Both Clang test
+  profiles passed GPU parity. Four N32 functional replays passed with KiCad 10.0.8.
+  [Paired timings and DRC results](PERF_TUNING_LOG.md#retrain-and-four-phase-comparison)
+
+| Stable router output | SHA-256 |
+|---|---|
+| STM32 signals | `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9` |
+| STM32 GND | `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3` |
+| Hades signals | `1DFAB4B437DB1E140BD47C1016CC43988A9FF88D1537F9EA2C15252448808D04` |
+| Hades GND | `60C8BE644FF002A188B0578316677FE8D4DB6894AA7A20C997AF38CF17F0B7A8` |
+
+## 2026-11-26 delivery
+
+The build command in this historical entry applies to the listed source snapshot.
+
+- Retained executable: `build/openpda-route-memo-pgo.exe`
+- SHA-256: `5DB4F6FE2EEA8B9F9ABA29040066B4E763B9FB51B803B66EEB93E79294CC3590`
+- Toolchain: Clang 23.1.5 `clang-cl /std:c++latest /O2 /MT /EHsc /arch:AVX2 -flto`
+  with the frozen PGO profile below. Two builds from this checkout gave the
+  same SHA-256. The profile was trained on copied N32 signals, automatic
+  refinement, connected planning and report workloads.
+- Frozen profile: `profiles/openpda-memo-n32.profdata`, SHA-256
+  `F47D315F07D0F88F7E70C0143C42F4B7FC1FE438C9CA485F40DC963BEE0DFB37`.
+- Source hash: `89E13ED56E769141C802A2618AB6ACCDD2E4B80010CC8BBB604CFE51C6B82E3A`.
+- Rebuild:
+  `pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-memo-n32.profdata -Out build/openpda-route-memo-pgo.exe -ObjDir build/memo-pgo-repro-obj`.
+- Gate: both native Clang profiles passed with N32 Rev F, including GPU
+  window parity. The KiCad 10.0.8 replays are recorded in
+  `build/memo-local-regression/summary.json`,
+  `build/memo-topology-regression/summary.json` and
+  `build/memo-n32-delivery/summary.json`. See [Stage 5](PLAN_STAGE5.md).
+  The STM32 and Hades hashes later in this manifest are historical references.
+
+The first Stage 5 delivery is retained as `build/openpda-route-stage5-initial.exe`,
+SHA-256 `AA1CBBBCC0776D65C97C6D02031AE7B0B46948A824189556A9C5D21BFCB46AA9`.
+
+The local-routing Stage 5 delivery is retained as `build/openpda-route-stage5-complete.exe`,
+SHA-256 `7E741A28CA18CFC72E593F0FA65F49084F8E038F8E427A1780B65DC486A5876F`.
+
+The first topology delivery is retained as `build/openpda-route-stage5-topology.exe`,
+SHA-256 `9123797D92175A894149AB0721C7D99B288ECD45E4B50565A9DE6CCCB50B5B9D`.
+
+The preceding closeout delivery is retained as `build/openpda-route-stage5-closeout.exe`,
+SHA-256 `745770FBEE955C853E905B298C2B9BC891D8F1C522531735A26B183C210252DB`.
+
+The previous `DF5EC1D46B743D3E543915CA63BB56A8A186BB56FCB95178399C6CA6EE23C2E6`
+delivery is retained locally as `build/openpda-route-stage4.exe`. It used the
+same frozen profile.
 
 ## Historical controls (hashes retained, files removed)
 
@@ -71,11 +94,13 @@ log, but the files are no longer on disk.  The full A/B history is in
 | `openpda-route-a3-retrain.exe` | A3 delivery candidate | `93CA053993AC58CB207A4FFD3A515E30657EBCD53D036CD0FD95AE90A2C7F704` |
 | `openpda-route-gpu.exe` | E0 GPU-fix `-SkipPgo` build | `D60C7A25C5BC50509567B18BFEB92ECE29B6A3705902597FAE413EE507C9D68A` |
 
-## Historical profile hashes (only the current profile is retained)
+## Current and historical profile hashes
 
 | file | purpose | SHA-256 |
 |---|---|---|
-| `openpda-clean.profdata` | current delivery profile (cleaned source) | `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1` |
+| `openpda-field-mixed.profdata` | current N32 and dual-board delivery | `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE` |
+| `openpda-memo-n32.profdata` | 2026-11-26 N32-trained delivery | `F47D315F07D0F88F7E70C0143C42F4B7FC1FE438C9CA485F40DC963BEE0DFB37` |
+| `openpda-clean.profdata` | preceding delivery profile (cleaned source) | `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1` |
 | `openpda-b3.profdata` | Batch 3 profile (previous delivery) | `2ECC0F930F1D71758A6F182F325854E5CA19EFA4AEA8BA2AE11F05E0FF994781` |
 | `openpda-b2.profdata` | Batch 2 profile | `846D95BB67AA88A75453CF4062CC3FD6C8F51E3C484E872EA609449E8676D602` |
 | `openpda-b1.profdata` | Batch 1 profile | `8F5F5614E559577BD9D09E64AA205F87040692B1477636A63123344D5E5AF92F` |
@@ -99,12 +124,12 @@ Do not use any historical binary for A/B or delivery.
 
 ```powershell
 # Reproducible delivery from the frozen profile (two builds are byte-identical)
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-clean.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-field-mixed.profdata `
     -Out build/openpda-route-final.exe -ObjDir build_llvm_final
 
-# Retrain from scratch on the pinned STM32/Hades boards (profile will differ;
+# Retrain on copied N32 fixtures and the two performance boards (profile will differ;
 # record the new profile hash and binary SHA together)
-pwsh -File build/build_llvm.ps1 -Out build/openpda-route-merged.exe `
+pwsh -File build/build_llvm.ps1 -TrainMixed -Out build/openpda-route-merged.exe `
     -ObjDir build_llvm_merged
 
 pwsh -File build/build_tests_llvm.ps1 -OutDir build/clang-tests-final-lto

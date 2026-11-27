@@ -589,3 +589,42 @@ done.  Items not in this list are explicitly not router defects.
 - **Hades bench precision (fixed).**  `bench/hades_route.py` printed the
   per-phase seconds with one decimal, so `perf_bench.py` recorded 4.9/4.3 and
   could not resolve sub-0.1 s changes.  It now prints three decimals.
+
+## 2026-11-26 Stage 5 N32 regression
+
+- Scoped routing and companion cleanup now protect input copper outside the
+  authorised scope. KiCad locks and explicit UUID protection are enforced
+  throughout rip, repair, relayer and prune. The Rev F PB1 tests preserve every
+  foreign copper object and yield zero opens after KiCad refill.
+- An explicit `--copper-to-hole` minimum applies the actual NPTH drill
+  geometry to candidate and write-time checks. The Rev F PB1 7x bottom-cost
+  control reproduces two 0.2492 mm SW1 violations. The 0.2500 mm rule produces
+  a legal candidate.
+- Group lift and reroute write only after exact geometry, connectivity and
+  configured endpoint path checks. The N32 replay covers rejection and a
+  passing ADC3 candidate, plus KiCad refill, DRC and schematic parity.
+
+## 2026-11-26 Stage 5 global topology limits
+
+- An unreachable verdict from the topology probe is scoped to its named
+  raster and authorisation policy. The report separates a reached budget,
+  unrepresented terminals and unsupported routing rules from that verdict.
+- Axis-aligned cuts give necessary capacity bounds for the raster. Coarse
+  corridors can merge disconnected interiors and need fine realisation.
+  The binary selector proves an optimum only within its generated set
+  when the bounded search finishes.
+- The archived N32 D1 input still has two target signal opens after the
+  global planner. The sole realised destructive candidate was rejected
+  and the baseline KiCad counts were preserved.
+  [N32 topology experiments](PLAN_STAGE5.md#原路线的图论实验)
+
+## 2026-11-26 Stage 5 closeout
+
+- Connected tile components now reject false joins between isolated exits.
+  A directed test also verifies that one-way moves survive contraction.
+- Shared branch pricing uses one resource across a batch, while actual
+  edits retain per-object permissions. The D1 split test verifies equal
+  branch price when the file representation splits one segment in two.
+- The original D1 single-stage limitation remains visible in its control.
+  The scoped group and connected-planning recipe closes both target opens
+  with the same inherited KiCad counts. [Closeout](PLAN_STAGE5.md#开发备忘收尾)

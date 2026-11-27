@@ -949,3 +949,237 @@ measured consumed precomputed fields only and are not comparable.  Use
 - Exactness after the move: STM32 signals/GND `A62C1C13...` / `11F39963...`,
   Hades signals/GND `1DFAB4B4...` / `60C8BE64...`; opens 48->0 / 26->1 /
   160->6 / 98->4; STM32 DRC 4/31.  Full native suite green (LTO and no-LTO).
+
+## 2026-11-26 - Stage 5 - N32 bounded fine-grid experiment
+
+- Delivery `AA1CBBBCC0776D65C97C6D02031AE7B0B46948A824189556A9C5D21BFCB46AA9`.
+  Frozen Clang PGO profile `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`.
+  Two PGO+LTO builds matched byte-for-byte.
+- Board: N32-Control Rev F, `CD72D9233EE19AF7B67AEB5B9F42E9E0420B922CA231D534F74BDB692BB3879A`.
+  Run `python bench/stage5_n32.py --router build/openpda-route.exe --out-dir build/n32-stage5-replay`.
+  The same prepared SWCLK input, rules and binary were used both times.
+
+| Case | Settled cells | Field compute | Process wall | Router opens | KiCad opens / DRC / parity |
+|---|---:|---:|---:|---:|---:|
+| Whole-board 0.025 mm | 878,210 | 0.05 s | 0.13 s | 0 | 0 / 0 / 0 |
+| 0.025 mm with `RECT:20,2,34.5,17.5` | 373,586 | 0.03 s | 0.17 s | 0 | 0 / 0 / 0 |
+
+- Both fine-grid variants produced
+  `DE27237E34E44C8D4CF9B4DB07FF956F659F524249784998FA00EF720E16877A`.
+  Both used two vias and 22.063 mm of bottom-layer copper. The 0.05 mm
+  control had one open. The bounded search settled 57.5% fewer cells.
+- Verdict: accepted as an opt-in N32 functional result. This single
+  process-wall observation supports no board-wide speed claim. The
+  existing two-board performance history is unchanged.
+
+## 2026-11-26 - Stage 5 - mixed SWCLK mesh and shortest-path tie experiment
+
+- Delivery `7E741A28CA18CFC72E593F0FA65F49084F8E038F8E427A1780B65DC486A5876F`.
+  Frozen Clang PGO profile `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1`.
+  Two builds with the profile matched byte-for-byte.
+- Same Rev F SWCLK seed `623EF1E1241C4108731C47C0D9E423DEBE0D65AD2CD87CDCFC60FDA582D0DB43`,
+  rules and via cost 85 across the three runs. Reproduce via
+  `python bench/stage5_n32.py --router build/openpda-route.exe --out-dir build/n32-stage5-complete-replay`.
+  Mixed window `26,14,31,19` uses 0.025 mm. The exterior pitch is 0.05 mm.
+
+| Variant | Settled cells | Internal route timing | Via count | Bottom length | KiCad opens / DRC / parity |
+|---|---:|---:|---:|---:|---:|
+| Full 0.025 mm field | 878,210 | 0.048 s field | 2 | 22.063 mm | 0 / 0 / 0 |
+| Mixed, default tie | 439,620 | 0.079 s route | 2 | 23.464 mm | 0 / 0 / 0 |
+| Mixed, fewest turns | 439,620 | 0.086 s route | 2 | 21.506 mm | 0 / 0 / 0 |
+
+- SHA-256 in table order:
+  `DE27237E34E44C8D4CF9B4DB07FF956F659F524249784998FA00EF720E16877A`,
+  `9CF61DC795F87230E61CDA2B02D6F0FB0B3F35703C1A5A26B32AFF2948517CE0`,
+  `80BEAAC856EB7250CF9940F2D6E91D01571CBC1F8296118BEF2F2FA22A83D387`.
+- The mixed variants charge identical track and via costs (9,836 and 170).
+  The least-turn variant reduces the bends from 21 to 7 and the one-step
+  segments from 3 to 0. Timing columns measure different code scopes.
+- Verdict: completed the N32 functional comparison and retained both as opt-in
+  modes. No wall-clock speedup or default routing change is credited.
+
+## 2026-11-26 — Stage 5 global topology A/B on N32
+
+The Rev F comparisons used identical stripped-net copies, fixed routing
+rules and no ordinary passes. The available time and candidate limits
+were equal within each comparison. The stage trades extra candidate
+generation and selection work for more closed connections.
+
+| Seed | Opens with legacy plan → topology plan | Generated candidates | KiCad new violations / parity |
+|---|---:|---:|---:|
+| PB1 and SWCLK | 2 → 0 | 0 → 6 | 0 / 0 |
+| PB1 and ADC3 | 2 → 0 | 5 → 25 | 0 / 0 |
+| ADC3 and ADC4 | 4 → 1 | 7 → 42 | 0 / 0 |
+| ADC1–ADC4 and PB1 | 8 → 2 | 23 → 88 | 0 / 0 |
+| ADC1–ADC4, PB1 and SWCLK | 10 → 0 | 21 → 82 | 0 / 0 |
+
+The last case kept 50 refined corridor candidates and closed all 18 initial
+opens. On the archived D1 input the topology stage retained
+the starting board. Its only surviving candidate failed the transactional
+gate. Exact optimality refers to the bounded candidate set.
+
+The existing N32 regression produced 37 project board files, all byte for
+byte identical to the previous Stage 5 delivery. Eight named route replays
+also matched their SHA-256 values, field work counts and DRC results.
+Both native test profiles passed including GPU parity, and two builds from
+`profiles/openpda-clean.profdata` produced the same executable hash.
+See [N32 experiment](PLAN_STAGE5.md#原路线的图论实验) and [artifact manifest](ARTIFACTS.md).
+
+## 2026-11-26 — Stage 5 connected corridor and memo closeout
+
+N32 Rev F ADC3/ADC4 tests used the same removed copper, manufacturing rules,
+one candidate round and four candidates per net. Both cases emitted 16
+candidates and 96 cross-net candidate pairs. The whole-board generation
+produced 24 conflicts and connected corridors with reserved candidate
+copper produced 16, a 33.3% reduction. This measures the conflict graph.
+The corridor case spent more time on candidate generation in this run.
+All four examined pairs produced at least three candidates.
+
+The Rev D D1 recipe started with 43 KiCad unconnected items. Scoped
+group repair and escape-via search reduced that to 42, then additive
+connected planning reduced it to 41. The 26 inherited DRC violations
+and zero schematic discrepancies matched the input, and protected copper
+UUIDs and bytes were retained.
+
+Both Clang native profiles passed, including GPU window parity. The two
+frozen-profile builds matched. The earlier local integration replay
+reproduced 37 board files byte for byte. See the three replay summaries
+listed in [the artifact manifest](ARTIFACTS.md).
+
+## 2026-11-26 — Remaining memo checks and N32 profile
+
+Rebuilt the delivery with the N32 profile-generation workload covering
+ordinary signal passes, automatic SWCLK refinement, connected planning
+and measurements. The fresh build and the build from its frozen profile
+had matching SHA-256. The Clang LTO and diagnostic suites passed,
+including the GPU window matrix, outlet ranking, a priced legal branch
+replacement and the tee centreline measurement.
+
+The older N32 local replay retains all 37 board files byte for byte.
+The topology comparison still closes the largest case from 10 open
+connections with the legacy planner to zero with topology planning,
+with no new KiCad findings. The additional N32 replay records single
+object refill perturbations against a fresh baseline and checks the
+genetic path gate with clean KiCad control cases. These are functional
+and reproducibility checks. See [the three reports](ARTIFACTS.md#current-delivery).
+
+## 2026-11-27 — CPU field, source reachability and genetic search
+
+The [research memo](PERF_BACKLOG.md#2026-11-27-research-memo-and-execution-scope)
+records the archived 104-run screen against delivery `5DB4F6FE…`. All four
+stable output hashes and routing counters matched. On Hades GND, retaining
+radix bucket capacity reduced growth events from 973,306 to 185 with identical
+heap pops, but the four-round wall comparison regressed both STM32 phases.
+Compiling a separate common-rule loop also produced mixed phase results.
+
+The delivery experiment implements three native candidates. The ordinary
+relaxation compares the stored distance against the 64-bit lower bound before
+loading occupancy and history. Diagnostic overflow propagation retains its
+existing checks. Serial target filtering uses a reusable source bitmap at
+32,768 targets and 64 source entries, with at most four bitmap words per
+target. Smaller and sparse workloads retain the ordered search. The inspected
+Hades GND runs above 32,768 retained targets accounted for 1.128 s of source
+preparation and filtering. The equivalent Hades signals cases accounted for
+0.022 s. These times describe the original work.
+
+`--stitch-source-proof` checks a conservative supergraph before each final
+stitch field. Direction and window restrictions are relaxed in that graph.
+Every legal field via either passes the general via guard or uses a fixed-free
+exemption. The source walk includes both. Only a fully explored component
+with no target can skip the field. The option defaults off to preserve existing
+field-work counters. Native tests cover caged sources, shared terminals,
+diagonal and via escapes, layer restrictions and the size cap.
+
+Genetic search now copies a single project snapshot and reuses successful
+KiCad reports by board SHA-256 within that invocation. Each trial reruns its
+authorisation and requested path checks. The 13-trial N32 closeout made eight
+native DRC calls including its input, reusing six reports. Every trial result,
+the selected board and the winner matched the archived replay. The positive
+and negative path gates both passed. These are functional measurements.
+
+### Retrain and four-phase comparison
+
+Clang 23.1.5, `/O2 /arch:AVX2 /MT -flto`. Baseline executable
+`5DB4F6FE2EEA8B9F9ABA29040066B4E763B9FB51B803B66EEB93E79294CC3590`.
+The combined source SHA-256 is
+`ACCBB59FFBBB1852BE9E595F5F946E336B654886E7453BD6F02B040EB3F58B19`.
+We trained that source on N32 alone (binary `5809E83C…`, profile `CF44F999…`)
+and on N32 plus STM32/Hades (binary `F4531B7D…`, profile `802930C5…`).
+Both the mixed training build and its frozen-profile rebuild produced
+`F4531B7DB0447996CD5E754A28D739C88B6B5589F6F1C13451ED001C9303B4BA`.
+
+Four interleaved rounds per candidate used identical phase inputs and the
+default CPU thread count. STM32 used the two `perf_bench.py` phase commands.
+Hades used the purpose order, fanout, rules, batch 7 and two cycles from
+`hades_route.py` on the fixed stripped input without initial refill. Each GND
+run used the matching pinned signals output. Times below are router wall
+medians. The percentages are medians of the individual paired changes.
+
+| Phase | Baseline s | Mixed s | Mixed vs baseline | N32-only vs baseline | Router opens |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.644 | 0.558 | −10.44% | −3.29% | 48 → 0 |
+| STM32 GND | 0.929 | 0.834 | −10.38% | −9.35% | 26 → 1 |
+| Hades signals | 14.716 | 11.024 | −25.92% | −15.89% | 160 → 6 |
+| Hades GND | 14.685 | 11.347 | −25.05% | −19.83% | 98 → 4 |
+
+All four board digests matched the historical controls, as did every
+non-timing report field in default mode. Mixed beat the original in 15/16
+pairs. Mixed vs the same source trained only on N32 gave −4.39%, +0.54%,
+−5.23% and −2.74%. These are package-level measurements.
+
+The separate three-round comparison of `--stitch-source-proof` against the
+same mixed executable gave −27.39% on Hades signals (3/3 faster) and +4.97%
+on Hades GND (1/3 faster). Hades signals reported fields 199 → 194 and settled
+cells 117,473,996 → 102,186,934. STM32 GND reported 47 → 46 and 19,156,654 →
+18,048,429. Nested cycles roll back some work counters. All output hashes
+and every other non-timing report field were identical.
+
+Independent fixed-input KiCad 10.0.8 DRC retained the class set and counts of
+unconnected items (21 / 4 / 49 / 11, in table order). On the byte-identical
+Hades outputs only the inherited `shorting_items` count fluctuated. The full
+strip/refill/close workflow ended at 7 KiCad unconnected items on both sides,
+270 vs 278 final violations. The entire difference was 68 vs 76
+`shorting_items`. Every object in those pairs was a PTH pad already present
+in its prepared input. All other class counts were identical. The independent
+refills generated different input bytes. Full pipeline wall times of 39.2
+and 56.2 s were collected during other verification work, outside the timed A/B.
+
+LTO and `-SkipLto` native suites passed, including the GPU matrix on an RTX
+4060 Laptop. All four N32 functional replays passed. The local / topology /
+memo / closeout replay directories reproduced respectively 48 / 32 / 13 / 26
+board files byte-for-byte against their archives. Raw reports and commands
+for this run are under `build/perf-delivery-1795744383227`.
+
+### Candidate decisions
+
+A matched Clang `-SkipPgo` two-round screen compared `A23E4375…` with
+`236F1764…`. The median paired changes in table order were −12.88%, −15.79%,
+−29.16% and −29.81%. Both rounds reproduced every board and non-timing counter.
+
+We also rebuilt each deferred variant on top of the combined source and the
+frozen mixed profile. Against `F4531B7D…`, three paired rounds with retained
+radix buckets (`92F4CF00…`) gave +16.96%, +15.79%, +9.80% and +21.40%.
+The common-rule loop (`20146388…`) gave +0.59%, −4.81%, +2.97% and −2.74%.
+Both reproduced the controls. Reject the bucket change for its wall regression
+and the specialized loop for the inconsistent return on an additional hot loop.
+The selected source retains the existing radix heap and a single field loop.
+
+One additional working-set sweep sampled each process's Windows peak at 50 ms
+intervals. The original delivery measured 124.34 / 29.82 / 168.30 / 107.91
+MiB across the four phases. The selected delivery measured 123.28 / 30.36 /
+168.47 / 108.05 MiB. Retaining radix buckets reached 115.14 MiB on Hades GND.
+
+We also replayed both Hades phases on the *same* pre-refilled input from the
+full workflow (`A4CAEFF47142936FE2452C0BC355D99D3FC331A344632A89B18383381C7BD66C`).
+The original and selected executables produced byte-identical signals
+(`F491B4410561BBDB873D43193E1DCA9CFEAEAF51830DD576A81EF13C145FC9C9`, 6 opens)
+and GND (`8D8CF4BAFCF12397F7BFF473B94C4510F2D10B1B05928EE55F9C788D9ABFFD2A`, 1 open).
+The 124 paired measurements and 16 working-set runs are in `paired.jsonl`
+and `peak.jsonl` in the run directory. Per-phase native DRC is in
+`fixed-drc.json`. The final benchmark comparison uses `gate.py timed 4` there.
+
+Verdict. Install `F4531B7D…` as `build/openpda-route.exe`. Rebuilding from
+`profiles/openpda-field-mixed.profdata` at its published path reproduced the
+same binary. A post-install STM32 signals run reproduced `A62C1C13…` and
+closed all 48 input opens. The previous executable remains available as
+`build/openpda-route-memo-pgo.exe`. [Delivery manifest](ARTIFACTS.md#current-delivery)

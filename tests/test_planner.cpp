@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "openpda/planner.hpp"
+#include "openpda/field.hpp"
+#include "openpda/region.hpp"
 
 namespace {
 
@@ -36,6 +38,67 @@ CoarseGrid empty_board(Grid& grid, int layers = 2) {
 }  // namespace
 
 int main() {
+  {
+    Rules rules;
+    Grid grid = make_grid(3 * NM_PER_MM, 3 * NM_PER_MM, rules.grid, rules);
+    std::vector<std::uint8_t> passable(grid.cells.size());
+    // Two disconnected exits in the same coarse tile, fed from opposite sides.
+    for (int x = 3; x <= 25; ++x) passable[grid.idx(0, x, 22)] = 1;
+    for (int x = 28; x <= 52; ++x) passable[grid.idx(0, x, 36)] = 1;
+    const int source = grid.idx(0, 3, 22), target = grid.idx(0, 52, 36);
+    std::array<std::uint8_t, kMaxLayers> dirs;
+    dirs.fill(kAllDirections);
+    auto portals = make_portals(grid, rules, passable, {}, dirs);
+    CoarsePath path;
+    const int src_tile = coarse_of(portals.coarse, grid, source);
+    const int dst_tile = coarse_of(portals.coarse, grid, target);
+    CHECK(coarse_route(portals.coarse, {&src_tile, 1}, {&dst_tile, 1}, 0xff, 150, path, &portals) &&
+          !portal_route(portals, {&source, 1}, {&target, 1}, 150, kUnitLayerCosts, path),
+          "connected portals reject a false stitch inside a tile");
+    for (int y = 22; y <= 36; ++y) passable[grid.idx(0, 25, y)] = 1;
+    for (int x = 25; x <= 28; ++x) passable[grid.idx(0, x, 36)] = 1;
+    portals = make_portals(grid, rules, passable, {}, dirs);
+    CHECK(portal_route(portals, {&source, 1}, {&target, 1}, 150, kUnitLayerCosts, path),
+          "connecting the two exits restores reachability");
+    dirs.fill(parse_directions("0,90"));
+    portals = make_portals(grid, rules, passable, {}, dirs);
+    CHECK(portal_route(portals, {&source, 1}, {&target, 1}, 150, kUnitLayerCosts, path) &&
+          !portal_route(portals, {&target, 1}, {&source, 1}, 150, kUnitLayerCosts, path),
+          "contraction retains one-way fine moves within a tile");
+  }
+  {
+    Grid grid;
+    Rules rules;
+    grid = make_grid(6 * NM_PER_MM, 6 * NM_PER_MM, rules.grid, rules);
+    std::vector<std::uint8_t> passable(grid.cells.size(), 1);
+    std::vector<std::uint8_t> vias(grid.N);
+    for (int y = 40; y < 80; ++y)
+      for (int x = 40; x < 80; ++x) passable[grid.idx(0, x, y)] = 0;
+    std::array<std::uint8_t, kMaxLayers> dirs;
+    dirs.fill(kAllDirections);
+    auto p = make_portals(grid, rules, passable, vias, dirs);
+    const auto& cg = p.coarse;
+    const int src = cg.idx(0, 1, 2), tgt = cg.idx(0, 4, 2);
+    const std::vector<int> top{src, cg.idx(0, 1, 1), cg.idx(0, 2, 1), cg.idx(0, 3, 1), tgt};
+    const std::vector<int> bottom{src, cg.idx(0, 1, 3), cg.idx(0, 2, 4), cg.idx(0, 3, 4),
+                                  cg.idx(0, 4, 3), tgt};
+    CHECK(p.obstacle_anchors.size() == 1 && topology_signature(p, top) != topology_signature(p, bottom),
+          "opposite obstacle detours have different ordered signatures");
+    const int target_b = cg.idx(1, 4, 2);
+    CoarsePath path;
+    CHECK(!coarse_route(cg, {&src, 1}, {&target_b, 1}, 0xff, kCostVia, path, &p),
+          "layer assignment cannot invent a via portal");
+    vias[grid.idx(0, 20, 40)] = 1;
+    p = make_portals(grid, rules, passable, vias, dirs);
+    if (coarse_route(cg, {&src, 1}, {&target_b, 1}, 0xff, kCostVia, path, &p)) {
+      std::vector<std::uint8_t> mask, via_mask;
+      portal_mask(p, grid, path, mask, via_mask);
+      CHECK(via_mask[grid.idx(0, 20, 40)] && !via_mask[grid.idx(0, 80, 40)],
+            "refinement allows layer transitions only in the chosen via tiles");
+    } else {
+      CHECK(false, "a real via portal should enable the coarse layer change");
+    }
+  }
   {
     Grid grid;
     const CoarseGrid cg = empty_board(grid);

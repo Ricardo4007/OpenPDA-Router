@@ -1,9 +1,50 @@
 # Router performance backlog and working rules
 
-Updated: 2026-11-20.  Status: **in progress.**  Companion log:
+## 2026-11-27 research memo and execution scope
+
+The control for this investigation was the 2026-11-26 delivery
+`5DB4F6FE2EEA8B9F9ABA29040066B4E763B9FB51B803B66EEB93E79294CC3590`.
+Its N32 profile was `F47D315F07D0F88F7E70C0143C42F4B7FC1FE438C9CA485F40DC963BEE0DFB37`.
+We checked 104 phase outputs and their routing counters against the stable
+STM32 and stripped Hades inputs. The table gives the median of four paired
+changes in router wall time. Each GND phase started from the same signals output.
+
+| Candidate | STM32 signals | STM32 GND | Hades signals | Hades GND |
+|---|---:|---:|---:|---:|
+| Reject a neighbour whose lower bound cannot improve its distance | −9.2% | −9.1% | −15.4% | −5.0% |
+| Use a membership bitmap to filter large target lists | +1.2% | −4.9% | +4.5% | −11.6% |
+| Retain radix bucket capacity after redistribution | +6.8% | +4.8% | −1.4% | −1.2% |
+| Specialize the loop for common routing rules | +1.5% | −0.3% | −5.9% | −0.1% |
+
+The Hades GND control varied substantially across rounds. Clang discarded
+profile counts for edited functions. Retrain the neighbour precheck, measure
+the bitmap on large source/target lists, and use paired whole-phase measurements
+before selecting a delivery. Defer the bucket and common-loop variants on this
+evidence. The bucket change also raised median Hades GND peak working set by
+about 7 MiB.
+
+In Hades signals, 12 stitch searches exhausted the field. A bounded source-side
+walk in a more permissive graph exhausted 9 components of 55–152 cells without
+finding any target. The normal solver settled 27,543,579 cells in those 9 calls
+and spent 1.588 s. All 12 probes together took 3.1 ms. An enabled shortcut
+changes actual field-work counters, so verify it separately from the default
+exact-output and counter gate. Reaching the walk limit must run the ordinary
+field. In Hades GND, serial source exclusion and its setup took 1.31 s over
+116 attempts and 20.15 million retained targets.
+
+In the archived N32 genetic replay, 13 genomes produced seven distinct boards.
+Repeated hashes had identical KiCad DRC summaries. Test reuse within one search
+and its fixed project context, retaining each genome's authorisation and path
+checks. N32 is a functional replay. Performance decisions use STM32 and Hades.
+Detailed observations are in the local `build/perf-deep-1795702280741/findings.json`.
+Implementation decisions and delivery gates are in [the tuning log](PERF_TUNING_LOG.md).
+
+## 2026-11-20 campaign record
+
+Companion log:
 `PERF_TUNING_LOG.md`.
 
-Current delivery: `openpda-route.exe` SHA-256 `93CA0539...` (E0+E1+A1+C1+B1+E4+B2+A7+A5+B4+C7+C8+A6+A8+C4+C2 append+C3+C6+A3),
+Delivery at campaign close: `openpda-route.exe` SHA-256 `93CA0539...` (E0+E1+A1+C1+B1+E4+B2+A7+A5+B4+C7+C8+A6+A8+C4+C2 append+C3+C6+A3),
 frozen profile `6A43837F...`.  Status: **exact-only campaign complete** — every
 exact item has been attempted.  Accepted: E0/E1/E4 retrain/E5/E6/E8/E9/E10,
 A1, A3, A5, A6, A7, A8, B1, B2, B4 (exact, not credited), C1 (no wall win),

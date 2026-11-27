@@ -27,9 +27,13 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <queue>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <string>
 #include <tuple>
@@ -41,6 +45,7 @@
 #include "openpda/planner.hpp"
 #include "openpda/raster.hpp"
 #include "openpda/select.hpp"
+#include "openpda/stage5.hpp"
 
 namespace openpda {
 namespace {
@@ -302,11 +307,9 @@ struct UnionFind {
 /// and the main commit skipped same-net pairs entirely, so two vias 0.05 mm
 /// apart could be committed.
 [[nodiscard]] bool holes_clear(const Item& a, const Item& b, const Rules& rules) {
-  if (a.drill <= 0 || b.drill <= 0) return true;
-  const __int128 need = static_cast<__int128>(a.drill + b.drill) / 2 + rules.hole_to_hole;
-  const std::int64_t dx = a.a.x - b.a.x;
-  const std::int64_t dy = a.a.y - b.a.y;
-  return static_cast<__int128>(dx) * dx + static_cast<__int128>(dy) * dy >= need * need;
+  return geom::copper_hole_clear(a, b, rules.copper_to_hole) &&
+         geom::copper_hole_clear(b, a, rules.copper_to_hole) &&
+         geom::drills_clear(a, b, rules.hole_to_hole);
 }
 
 /// True when `p` is inside the net's routing region (or the net has none).
@@ -323,7 +326,7 @@ struct UnionFind {
 /// the board, not just the default.  A `--net-clearance 0.4` net next to a
 /// 0.15 mm default is invisible to a query that only reaches 0.15 mm.
 [[nodiscard]] nm query_reach(const Rules& r) {
-  return std::max(r.clearance, r.clearance_reach);
+  return std::max({r.clearance, r.clearance_reach, r.copper_to_hole});
 }
 
 /// Layers a net may use.  Absent from `options.net_layers` means "all of them";
@@ -1106,7 +1109,8 @@ struct CandidatePath {
                                    std::uint8_t allowed, const std::uint8_t* allow,
                                    const std::array<std::uint8_t, kMaxLayers>& dirs,
                                    bool permissive_via, const TraceStyle& style,
-                                   CandidatePath& out) {
+                                   CandidatePath& out, const std::uint8_t* via_mask = nullptr,
+                                   Clock::time_point deadline = Clock::time_point::max()) {
   const int N = grid.N, W = grid.W;
   if (tgt.empty() || src.empty()) return false;
 
@@ -1120,13 +1124,24 @@ struct CandidatePath {
   spec.allowed_layers = allowed;
   spec.permissive_via = permissive_via;
   spec.allow = allow;
+  spec.via_allow = via_mask;
   spec.layer_dirs = dirs;
+  spec.layer_costs = options.layer_costs;
   spec.sources = src;
   // A7: uninitialised; `compute_field` fills it.
   DistPlane ldist(static_cast<std::size_t>(grid.L) * N);
   // CPU field: the GPU backend caches the occupancy planes by `grid.version`,
   // and a corridor mask is not part of that cache.
-  compute_field(spec, tgt, ldist.data(), false, nullptr);
+  std::vector<FieldCell> state;
+  FieldLimit limit;
+  FieldStats stats;
+  if (deadline != Clock::time_point::max()) {
+    state.resize(grid.cells.size());
+    limit = {state, 0, deadline};
+    spec.diagnostics = &limit;
+  }
+  compute_field(spec, tgt, ldist.data(), false, spec.diagnostics ? &stats : nullptr);
+  if (stats.capped) return false;
 
   std::int32_t start = -1;
   std::uint32_t best = kDistInf;
@@ -1154,14 +1169,16 @@ struct CandidatePath {
       if (cl == layer && !direction_allowed(dirs[static_cast<std::size_t>(layer)],
                                             cx - x, cy - y))
         return;
-      if (cl != layer &&
-          !via_legal_here(grid, static_cast<std::uint8_t>(net), rem, permissive_via))
+      if (cl != layer && (!options.allow_via ||
+          (via_mask && !via_mask[rem]) ||
+          !via_legal_here(grid, static_cast<std::uint8_t>(net), rem, permissive_via)))
         return;
       if (((allowed >> cl) & 1u) == 0) return;
       const int idx = grid.idx(cl, cx, cy);
       if (ldist[idx] == kDistInf) return;
       if (allow != nullptr && allow[idx] == 0) return;
-      const std::uint32_t c = w + entry_here;
+      const std::uint64_t c = (cl == layer ? w * spec.layer_costs[layer] : w) +
+                              static_cast<std::uint64_t>(entry_here);
       if (ldist[idx] + c != ldist[cur]) return;
       if (ldist[idx] < nd) {
         nd = ldist[idx];
@@ -1540,6 +1557,7 @@ std::vector<Item> cut_clear(const Item& other, const std::vector<Item>& copper, 
       piece.b = Pt{static_cast<nm>(static_cast<double>(other.a.x) + j * dx),
                    static_cast<nm>(static_cast<double>(other.a.y) + j * dy)};
       piece.legacy = other.legacy;
+      piece.replaces = other.uid ? other.uid : other.replaces;
       piece.uid = 0;  // a piece is new copper
       out.push_back(piece);
       if (st) {
@@ -2126,6 +2144,7 @@ struct NetJob {
   job.spec.allowed_layers = allowed_layers_for(net, options);
   job.spec.allow = allow;
   job.spec.layer_dirs = dirs;
+  job.spec.layer_costs = options.layer_costs;
   return true;
 }
 
@@ -2243,6 +2262,833 @@ Score score_items(std::span<const Item> items, nm clearance) {
   return s;
 }
 
+static std::vector<std::uint16_t> make_zone_grid(const Grid& grid, const RouteOptions& options) {
+  std::vector<std::uint16_t> zone_grid;
+  if (options.zones.size() >= 65535) throw std::runtime_error("too many zone islands");
+  if (!options.zones.empty()) {
+    zone_grid.assign(static_cast<std::size_t>(grid.L) * static_cast<std::size_t>(grid.N), 0);
+    for (std::size_t k = 0; k < options.zones.size(); ++k) {
+      const ZoneIsland& z = options.zones[k];
+      if (z.layer < 0 || z.layer >= grid.L) continue;
+      const auto id = static_cast<std::uint16_t>(k + 1);
+      const std::size_t base = static_cast<std::size_t>(z.layer) * grid.N;
+      for (const auto& sp : z.spans) {
+        if (sp[0] < 0 || sp[0] >= grid.H) continue;
+        const int a = std::max(sp[1], 0);
+        const int b = std::min(sp[2], grid.W - 1);
+        if (a > b) continue;
+        const std::size_t row = base + static_cast<std::size_t>(sp[0]) * grid.W;
+        std::fill_n(zone_grid.begin() + static_cast<std::ptrdiff_t>(row + a), b - a + 1, id);
+      }
+    }
+  }
+  return zone_grid;
+}
+
+bool preserves_connections(const Board& original, const Board& candidate, const Rules& rules,
+                           const RouteOptions& options, std::span<const std::uint32_t> nets,
+                           bool* improved) {
+  const auto grid = make_grid(original.width, original.height, rules.grid, rules, original.layers);
+  const auto zone_grid = make_zone_grid(grid, options);
+  const auto links = island_links(options.zones);
+  const auto preserves = [](const ReachSignature& before, const ReachSignature& after) {
+    return std::ranges::all_of(before.groups, [&](const auto& one) {
+      return std::ranges::any_of(after.groups, [&](const auto& other) {
+        return std::ranges::includes(other.pads, one.pads, std::less<>{}) &&
+               std::ranges::includes(other.islands, one.islands);
+      });
+    });
+  };
+  if (improved) *improved = false;
+  for (const auto net : nets) {
+    const auto before = reach_model(grid, zone_grid, options.zones, links, original.items, net);
+    const auto after = reach_model(grid, zone_grid, options.zones, links, candidate.items, net);
+    const auto old_copper = signature_of_groups(before.copper, original.items);
+    const auto new_copper = signature_of_groups(after.copper, candidate.items);
+    const auto old_zones = signature_of_groups(before.zones, original.items);
+    const auto new_zones = signature_of_groups(after.zones, candidate.items);
+    if (!preserves(old_copper, new_copper) || !preserves(old_zones, new_zones)) return false;
+    if (improved) *improved |= new_copper != old_copper || new_zones != old_zones;
+  }
+  return true;
+}
+
+namespace {
+
+struct CutImpact {
+    std::vector<std::string> pads;
+    std::uint64_t pairs = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> reconnect;
+  };
+
+CutImpact branch_impact(const Board& board, std::uint32_t net_id,
+                        const std::vector<std::uint32_t>& cut) {
+  const auto partition = [&](bool after) {
+    std::vector<Item> items;
+    std::vector<std::uint32_t> origins;
+    for (std::uint32_t i = 0; i < board.items.size(); ++i) {
+      if (board.items[i].net != net_id || (after && std::ranges::binary_search(cut, i))) continue;
+      items.push_back(board.items[i]);
+      origins.push_back(i);
+    }
+    ItemIndex partial;
+    partial.build(items, 2 * NM_PER_MM);
+    auto groups = clusters_of(partial, net_id);
+    std::vector<std::vector<std::uint32_t>> pads;
+    for (const auto& group : groups) {
+      std::vector<std::uint32_t> names;
+      for (const auto id : group)
+        if (board.items[origins[id]].kind == Kind::Pad) names.push_back(origins[id]);
+      if (!names.empty()) pads.push_back(std::move(names));
+    }
+    return pads;
+  };
+  std::map<std::uint32_t, std::size_t> after_group;
+  const auto after = partition(true);
+  for (std::size_t g = 0; g < after.size(); ++g)
+    for (const auto p : after[g]) after_group.emplace(p, g);
+  CutImpact impact;
+  for (const auto& group : partition(false)) {
+    std::set<std::size_t> seen;
+    for (const auto p : group) {
+      if (!seen.insert(after_group.at(p)).second || after_group.at(p) == after_group.at(group.front())) continue;
+      impact.reconnect.emplace_back(group.front(), p);
+    }
+    bool split = false;
+    for (std::size_t i = 0; i < group.size(); ++i) {
+      for (std::size_t j = i + 1; j < group.size(); ++j) {
+        if (after_group.at(group[i]) == after_group.at(group[j])) continue;
+        split = true;
+        ++impact.pairs;
+      }
+    }
+    if (split)
+      for (const auto p : group)
+        if (p < board.pad_ids.size()) impact.pads.push_back(board.pad_ids[p].endpoint);
+  }
+  std::ranges::sort(impact.pads);
+  impact.pads.erase(std::unique(impact.pads.begin(), impact.pads.end()), impact.pads.end());
+  return impact;
+}
+
+std::vector<std::uint32_t> physical_branch(const Board& board, const ItemIndex& index,
+                                          std::uint32_t item_id,
+                                          std::vector<std::string>* boundary = nullptr) {
+  const auto& item = board.items[item_id];
+  std::vector<std::uint32_t> branch, nearby;
+  branch.push_back(item_id);
+  if (item.kind == Kind::Segment) {
+    for (Pt at : {item.a, item.b}) {
+      std::uint32_t previous = item_id;
+      for (;;) {
+        index.query({at.x, at.y, at.x, at.y}, 0, nearby);
+        std::vector<std::uint32_t> next;
+        bool terminal = false;
+        for (const auto i : nearby) {
+          const auto& it = board.items[i];
+          if (it.net != item.net || i == previous || !geom::shares_layer(item, it) ||
+              geom::point_distance(it, at) > 0) continue;
+          if (it.kind != Kind::Segment || (at != it.a && at != it.b)) {
+            terminal = true;
+            if (boundary && i < board.pad_ids.size()) boundary->push_back(board.pad_ids[i].endpoint);
+          } else {
+            next.push_back(i);
+          }
+        }
+        if (terminal || next.size() != 1 ||
+            std::ranges::find(branch, next.front()) != branch.end()) break;
+        previous = next.front();
+        branch.push_back(previous);
+        const auto& it = board.items[previous];
+        at = at == it.a ? it.b : it.a;
+      }
+    }
+  }
+  return branch;
+}
+
+double branch_length_mm(const Board& board, std::span<const std::uint32_t> branch) {
+  double length = 0;
+  for (const auto i : branch) {
+    const auto& it = board.items[i];
+    if (it.kind == Kind::Segment)
+      length += std::hypot(static_cast<double>(it.a.x - it.b.x),
+                           static_cast<double>(it.a.y - it.b.y));
+  }
+  return length / NM_PER_MM;
+}
+
+double branch_price(double length_mm, std::uint64_t lost_pairs) {
+  return 0.25 + length_mm / 10.0 + 0.25 * static_cast<double>(lost_pairs);
+}
+
+// Screen a replacement in the unchanged neighbourhood, excluding the
+// cut copper's raster footprint. This is a priced witness, not permission
+// to edit or a proof that the entire candidate batch can be repaired.
+std::optional<double> branch_alternative(const Board& board, const Rules& rules,
+                                         const RouteOptions& options, const TraceStyle& style,
+                                         std::uint32_t net, const std::vector<std::uint32_t>& cut,
+                                         const CutImpact& impact, Clock::time_point deadline) {
+  if (impact.reconnect.size() != 1 || Clock::now() >= deadline) return std::nullopt;
+  Board staged = board;
+  const auto [from_pad, to_pad] = impact.reconnect.front();
+  for (auto it = cut.rbegin(); it != cut.rend(); ++it)
+    staged.items.erase(staged.items.begin() + *it);
+  auto translate = [&](std::uint32_t index) {
+    return index - (std::ranges::lower_bound(cut, index) - cut.begin());
+  };
+  const auto from_id = translate(from_pad), to_id = translate(to_pad);
+  Grid trial = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+  build(trial, staged.items, rules);
+  ItemIndex lookup;
+  lookup.build(staged.items, 2 * NM_PER_MM);
+  std::vector<std::int32_t> from, to, blocked;
+  for (const auto& group : clusters_of(lookup, net)) {
+    if (std::ranges::contains(group, from_id))
+      for (const auto i : group) cached_cells(trial, lookup, staged.items, i, from, false);
+    if (std::ranges::contains(group, to_id))
+      for (const auto i : group) cached_cells(trial, lookup, staged.items, i, to, false);
+  }
+  const auto net_region = options.net_regions.find(net);
+  auto region = build_region_mask(trial, net_region == options.net_regions.end() ? options.regions : net_region->second);
+  std::vector<std::uint8_t> allow = region;
+  if (allow.empty()) allow.assign(trial.cells.size(), 1);
+  for (const auto i : cut) cells_of_item(trial, board.items[i], blocked, false);
+  for (const auto i : blocked) allow[i] = 0;
+  // Existing same-net contacts still connect to the new copper.
+  for (const auto& ends : {std::cref(from), std::cref(to)})
+    for (const auto i : ends.get()) if (region.empty() || region[i]) allow[i] = 1;
+  const auto dirs = options.net_layer_dirs.find(net);
+  const auto& headings = dirs == options.net_layer_dirs.end() ? options.layer_dirs : dirs->second;
+  CandidatePath candidate;
+  const auto try_route = [&](const auto& source, const auto& target) {
+    return field_candidate(trial, rules, options, net, target, source, 0, false,
+                           std::max(1u, options.via_cost), allowed_layers_for(net, options),
+                           allow.data(), headings, false, style, candidate, nullptr, deadline);
+  };
+  if (!try_route(from, to) && !try_route(to, from)) return std::nullopt;
+  for (const auto& item : candidate.copper)
+    if (!item_inside_mask(trial, item, allow.data())) return std::nullopt;
+  const double length = branch_length_mm(board, cut);
+  double replaced = 0;
+  for (const auto& item : candidate.copper)
+    if (item.kind == Kind::Segment)
+      replaced += std::hypot(static_cast<double>(item.a.x - item.b.x),
+                              static_cast<double>(item.a.y - item.b.y)) / NM_PER_MM;
+  staged.items.insert(staged.items.end(), candidate.copper.begin(), candidate.copper.end());
+  if (!valid_candidate_geometry(staged, rules, options) ||
+      !preserves_connections(board, staged, rules, options, {&net, 1})) return std::nullopt;
+  return std::max(0.0, replaced - length) / 10.0 + .15 * candidate.vias;
+}
+
+}  // namespace
+
+FieldProbe probe_field(const Board& board, const Rules& rules, const RouteOptions& options,
+                       std::uint32_t net, const std::string& target, const std::string& source,
+                       Rect window, std::uint64_t max_cells) {
+  if (net == 0 || net >= board.net_names.size() || board.net_names.size() > 255)
+    throw std::runtime_error("field probe: invalid net");
+  const auto gw = std::llround(static_cast<double>(board.width) / rules.grid) + 1;
+  const auto gh = std::llround(static_cast<double>(board.height) / rules.grid) + 1;
+  constexpr std::int64_t max_plane = 24'000'000;
+  if (gw <= 0 || gh <= 0 || gw > max_plane / gh / board.layers)
+    throw std::runtime_error("field probe: full board exceeds the 24 million layer-cell limit");
+  Grid grid = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+  auto editable = [&](const Item& it) {
+    return !it.fixed() && it.net != 0 &&
+        (it.net == net || std::ranges::find(options.rip_nets, it.net) != options.rip_nets.end()) &&
+        (options.edit_uids.empty() || !it.uid ||
+         std::ranges::find(options.edit_uids, it.uid) != options.edit_uids.end());
+  };
+  if (options.allow_rip) {
+    grid.protected_nets.fill(true);
+    grid.protected_nets[net] = false;
+    for (const auto n : options.rip_nets)
+      if (n < grid.protected_nets.size()) grid.protected_nets[n] = false;
+    grid.editable_uids = options.edit_uids;
+    std::ranges::sort(grid.editable_uids);
+  }
+  build(grid, board.items, rules);
+  ItemIndex index;
+  index.build(board.items, 2 * NM_PER_MM);
+  const auto groups = clusters_of(index, net);
+
+  FieldProbe out;
+  out.window = window;
+  const auto gx = [&](nm x) { return static_cast<int>(std::clamp<nm>(x / grid.cell, 0, grid.W - 1)); };
+  const auto gy = [&](nm y) { return static_cast<int>(std::clamp<nm>(y / grid.cell, 0, grid.H - 1)); };
+  out.x0 = window.valid() ? gx(window.x0) : 0;
+  out.y0 = window.valid() ? gy(window.y0) : 0;
+  out.width = (window.valid() ? gx(window.x1) : grid.W - 1) - out.x0 + 1;
+  out.height = (window.valid() ? gy(window.y1) : grid.H - 1) - out.y0 + 1;
+  const int area = out.width * out.height;
+  if (out.width > 8192 || out.height > 8192 || area > 8'000'000)
+    throw std::runtime_error("field probe: image exceeds 8192 pixels per axis or 8 million pixels");
+
+  for (std::size_t g = 0; g < groups.size(); ++g) {
+    std::string description = "cluster:" + std::to_string(g + 1);
+    for (const auto i : groups[g])
+      if (i < board.pad_ids.size()) description += " " + board.pad_ids[i].endpoint;
+    out.clusters.push_back(std::move(description));
+  }
+  const auto resolve = [&](const std::string& selector) -> const Cluster& {
+    std::vector<std::size_t> matches;
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+      if (selector == "cluster:" + std::to_string(g + 1) ||
+          std::ranges::any_of(groups[g], [&](std::uint32_t i) {
+            return i < board.pad_ids.size() &&
+                   (board.pad_ids[i].endpoint == selector || board.pad_ids[i].uuid == selector);
+          })) matches.push_back(g);
+    }
+    if (matches.size() == 1) return groups[matches.front()];
+    std::string message = "field probe: endpoint '" + selector + "' must identify one cluster";
+    for (const auto& c : out.clusters) message += "\n  " + c;
+    throw std::runtime_error(message);
+  };
+  out.target = target;
+  out.source = source;
+  std::vector<std::int32_t> targets, sources;
+  for (const auto i : resolve(target)) cells_of_item(grid, board.items[i], targets, false);
+  if (!source.empty()) {
+    const auto& group = resolve(source);
+    for (const auto i : group) {
+      if (i < board.pad_ids.size() &&
+          (board.pad_ids[i].endpoint == source || board.pad_ids[i].uuid == source))
+        cells_of_item(grid, board.items[i], sources, false);
+    }
+    if (sources.empty())
+      for (const auto i : group) cells_of_item(grid, board.items[i], sources, false);
+  }
+  std::sort(sources.begin(), sources.end());
+  sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+
+  const auto net_region = options.net_regions.find(net);
+  const auto mask = build_region_mask(grid, net_region == options.net_regions.end()
+                                               ? options.regions : net_region->second);
+  const auto net_dirs = options.net_layer_dirs.find(net);
+  FieldSpec spec;
+  spec.grid = &grid;
+  spec.net = static_cast<std::uint8_t>(net);
+  spec.rip_pen = options.rip_pen;
+  spec.via_cost = options.via_cost;
+  spec.allow_via = options.allow_via;
+  spec.allow_rip = options.allow_rip;
+  spec.allowed_layers = allowed_layers_for(net, options);
+  spec.permissive_via = options.permissive_via;
+  spec.allow = mask.empty() ? nullptr : mask.data();
+  spec.window = window;
+  spec.layer_dirs = net_dirs == options.net_layer_dirs.end() ? options.layer_dirs : net_dirs->second;
+  spec.layer_costs = options.layer_costs;
+  out.layers = spec.allowed_layers & layers_mask(grid.L);
+  out.directions = spec.layer_dirs;
+
+  const std::size_t cells = grid.cells.size();
+  std::vector<FieldCell> status(cells);
+  DistPlane dist(cells);
+  FieldLimit limit{status, max_cells, Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                                             std::chrono::duration<double>(options.time_budget_s))};
+  spec.diagnostics = &limit;
+  compute_field(spec, targets, dist.data(), false, &out.stats);
+  for (const auto i : sources) {
+    if (status[i] == FieldCell::Settled) out.source_cost = std::min(out.source_cost, dist[i]);
+    out.source_overflow |= status[i] == FieldCell::Overflow;
+  }
+
+  out.state.resize(static_cast<std::size_t>(area) * grid.L);
+  out.costs.resize(out.state.size(), kDistInf);
+  out.marks.resize(out.state.size());
+  const auto offset = [&](int l, int x, int y) {
+    return static_cast<std::size_t>(l) * area + (y - out.y0) * out.width + (x - out.x0);
+  };
+  const auto in_window = [&](int x, int y) {
+    return x >= out.x0 && x < out.x0 + out.width && y >= out.y0 && y < out.y0 + out.height;
+  };
+  const auto cell_kind = [&](int i, int l) {
+    if (((spec.allowed_layers >> l) & 1) == 0 || (spec.allow && !spec.allow[i])) return ProbeCell::Masked;
+    const auto word = grid.cells[i];
+    const auto occ = cell_word_occ(word);
+    if (occ == kOccConflict || (cell_word_fixed(word) && occ != net)) return ProbeCell::Fixed;
+    if (!spec.allow_rip && occ && occ != net) return ProbeCell::Soft;
+    return ProbeCell::Unreachable;
+  };
+  for (int y = out.y0; y < out.y0 + out.height; ++y) {
+    for (int x = out.x0; x < out.x0 + out.width; ++x) {
+      const int rem = y * grid.W + x;
+      bool own = false, fixed = false, conflict = false;
+      int free_layers = 0;
+      for (int l = 0; l < grid.L; ++l) {
+        const auto word = grid.cells[grid.idx(l, x, y)];
+        own |= cell_word_occ(word) == net;
+        fixed |= cell_word_fixed(word) != 0;
+        conflict |= cell_word_occ(word) == kOccConflict;
+        free_layers += cell_kind(grid.idx(l, x, y), l) == ProbeCell::Unreachable;
+      }
+      const bool via = spec.allow_via && !conflict && free_layers >= 2 &&
+          (grid.via_ok[rem] || (!fixed && ((own && grid.via_ok_fixed[rem]) || spec.permissive_via)));
+      for (int l = 0; l < grid.L; ++l) {
+        const int i = grid.idx(l, x, y);
+        const auto at = offset(l, x, y);
+        auto state = cell_kind(i, l);
+        if (status[i] == FieldCell::Settled) {
+          state = ProbeCell::Distance;
+          out.costs[at] = dist[i];
+        } else if (status[i] == FieldCell::Overflow) {
+          state = ProbeCell::Overflow;
+        } else if (state == ProbeCell::Unreachable && out.stats.capped) {
+          state = ProbeCell::Pending;
+        }
+        out.state[at] = state;
+        if (via && cell_kind(i, l) == ProbeCell::Unreachable) out.marks[at] |= 4;
+      }
+    }
+  }
+  const auto mark_points = [&](const std::vector<std::int32_t>& points, std::uint8_t flag) {
+    for (const auto i : points) {
+      const int l = i / grid.N, rem = i % grid.N;
+      const int x = rem % grid.W, y = rem / grid.W;
+      if (!in_window(x, y)) continue;
+      if (flag == 1 && (dist[i] != 0 || status[i] != FieldCell::Settled)) continue;
+      out.marks[offset(l, x, y)] |= flag;
+    }
+  };
+  mark_points(targets, 1);
+  mark_points(sources, 2);
+  out.source_in_window = std::ranges::any_of(out.marks, [](std::uint8_t mark) { return (mark & 2) != 0; });
+  if (!out.source_in_window || out.source_cost != kDistInf || out.source_overflow) return out;
+
+  // Traverse possible travel out of the source by reversing the directional
+  // masks in the backward solver. Only settled cells can establish a frontier.
+  std::fill(status.begin(), status.end(), FieldCell::Unseen);
+  for (auto& dirs : spec.layer_dirs) dirs = static_cast<std::uint8_t>((dirs >> 4) | (dirs << 4));
+  FieldStats source_stats;
+  compute_field(spec, sources, dist.data(), false, &source_stats);
+  out.source_capped = source_stats.capped;
+  std::unordered_map<std::uint32_t, std::pair<nm, ProbeBlocker>> ranked;
+  std::vector<std::uint32_t> nearby;
+  const int first = sources.front() % grid.N;
+  const Pt source_at{(first % grid.W) * grid.cell, (first / grid.W) * grid.cell};
+  const nm reach = query_reach(rules) + std::max(rules.track_width, rules.via_diameter) / 2 + 5'000;
+  const auto record = [&](int l, int x, int y, bool via) {
+    const Pt p{x * grid.cell, y * grid.cell};
+    const nm distance = std::abs(p.x - source_at.x) + std::abs(p.y - source_at.y);
+    index.query(Rect{p.x, p.y, p.x, p.y}, reach, nearby);
+    for (const auto i : nearby) {
+      const Item& it = board.items[i];
+      if (it.net == net || (!via && !it.on_layer(l)) ||
+          (spec.allow_rip && editable(it) && !via)) continue;
+      const nm gap = it.clearance > 0 ? it.clearance : rules.clearance;
+      const nm half = (via ? rules.via_diameter : rules.track_width) / 2;
+      if (geom::point_distance(it, p) > static_cast<double>(gap + half + 5'000) &&
+          (!it.npth || geom::point_distance(geom::drill_shape(it), p) >
+                          static_cast<double>(rules.copper_to_hole + half + 5'000))) continue;
+      auto [entry, added] = ranked.try_emplace(i, distance,
+                                             ProbeBlocker{i, p, l, via, !editable(it)});
+      if (!added && distance < entry->second.first)
+        entry->second = {distance, ProbeBlocker{i, p, l, via, !editable(it)}};
+    }
+  };
+  for (int l = 0; l < grid.L; ++l) {
+    for (int y = out.y0; y < out.y0 + out.height; ++y) {
+      for (int x = out.x0; x < out.x0 + out.width; ++x) {
+        if (status[grid.idx(l, x, y)] != FieldCell::Settled) continue;
+        bool front = false;
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if ((!dx && !dy) || !in_window(x + dx, y + dy) ||
+                !direction_allowed(out.directions[l], dx, dy)) continue;
+            const auto state = cell_kind(grid.idx(l, x + dx, y + dy), l);
+            if (state != ProbeCell::Fixed && state != ProbeCell::Soft) continue;
+            front = true;
+            record(l, x + dx, y + dy, false);
+          }
+        }
+        const auto at = offset(l, x, y);
+        if (options.allow_via && (out.layers & (out.layers - 1)) && !(out.marks[at] & 4)) {
+          const std::size_t before = ranked.size();
+          record(l, x, y, true);
+          front |= before != ranked.size();
+        }
+        if (front) {
+          out.marks[at] |= 8;
+          ++out.frontier_cells;
+        }
+      }
+    }
+  }
+  std::vector<std::pair<nm, ProbeBlocker>> blockers;
+  for (const auto& [_, entry] : ranked) blockers.push_back(entry);
+  std::sort(blockers.begin(), blockers.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.first, a.second.item) < std::tie(b.first, b.second.item);
+  });
+  std::map<std::vector<std::uint32_t>, CutImpact> impact_cache;
+  for (auto& [_, blocker] : blockers) {
+    const auto& item = board.items[blocker.item];
+    blocker.branch = physical_branch(board, index, blocker.item, &blocker.boundary_pads);
+    blocker.branch_mm = branch_length_mm(board, blocker.branch);
+    for (const auto i : blocker.branch) blocker.branch_protected |= !editable(board.items[i]);
+    if (item.net && item.kind != Kind::Pad && !board.pad_ids.empty()) {
+      auto cut = blocker.branch;
+      std::ranges::sort(cut);
+      auto [hit, inserted] = impact_cache.try_emplace(cut);
+      if (inserted) hit->second = branch_impact(board, item.net, cut);
+      blocker.affected_pads = hit->second.pads;
+      blocker.lost_pad_pairs = hit->second.pairs;
+      blocker.branch_price = branch_price(blocker.branch_mm, blocker.lost_pad_pairs);
+    }
+    out.blockers.push_back(std::move(blocker));
+  }
+  return out;
+}
+
+std::string probe_topology(const Board& board, const Rules& rules,
+                           const RouteOptions& options, std::uint64_t max_cells) {
+  if (board.net_names.size() > 255) throw std::runtime_error("topology probe: too many nets");
+  const auto gw = std::llround(static_cast<double>(board.width) / rules.grid) + 1;
+  const auto gh = std::llround(static_cast<double>(board.height) / rules.grid) + 1;
+  if (gw <= 0 || gh <= 0 || gw > 24'000'000 / gh / board.layers)
+    throw std::runtime_error("topology probe: full board exceeds 24 million layer cells");
+  const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(options.time_budget_s));
+  std::array<bool, 255> selected{};
+  for (std::size_t n = 1; n < board.net_names.size(); ++n) {
+    const auto& name = board.net_names[n];
+    selected[n] = (name == "GND") == (options.phase == "gnd") &&
+                  (options.only_nets.empty() || std::ranges::find(options.only_nets, name) != options.only_nets.end());
+  }
+  const auto removable = [&](const Item& it) {
+    return options.allow_rip && it.net && !it.fixed() &&
+           (options.edit_uids.empty() || !it.uid ||
+            std::ranges::find(options.edit_uids, it.uid) != options.edit_uids.end()) &&
+           ((options.only_nets.empty() && options.rip_nets.empty()) || selected[it.net] ||
+            std::ranges::find(options.rip_nets, it.net) != options.rip_nets.end());
+  };
+
+  Grid current = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+  build(current, board.items, rules);
+  const auto zone_grid = make_zone_grid(current, options);
+  const auto links = island_links(options.zones);
+  enum class Reach { Yes, No, Budget, Unrepresented, Overflow, Unsupported };
+  constexpr const char* reach_name[]{"reachable", "unreachable", "budget", "unrepresented",
+                                     "overflow", "unsupported"};
+  struct Pair {
+    std::size_t a, b;
+    Reach current, fixed;
+    int cut = -1;
+  };
+  struct Net {
+    std::uint32_t id;
+    std::uint8_t layers;
+    std::vector<ReachGroup> groups;
+    std::vector<Pair> pairs;
+    std::vector<Rect> copper_boxes;
+    nm clearance = 0;
+    std::size_t removed_items = 0;
+    bool cut_eligible = false;
+  };
+  std::vector<Net> nets;
+  std::uint64_t settled = 0;
+  DistPlane dist(current.cells.size());
+  std::vector<FieldCell> state(current.cells.size());
+  for (std::uint32_t net = 1; net < board.net_names.size(); ++net) {
+    if (!selected[net]) continue;
+    auto groups = reach_model(current, zone_grid, options.zones, links, board.items, net).zones;
+    std::erase_if(groups, [](const ReachGroup& g) { return g.pads.empty(); });
+    if (groups.size() < 2) continue;
+    Net entry{net, static_cast<std::uint8_t>(allowed_layers_for(net, options) & layers_mask(current.L)),
+              std::move(groups)};
+    entry.clearance = rules.clearance;
+    for (const auto& [id, clearance] : options.net_clearance)
+      if (id == net) entry.clearance = clearance;
+    const bool unsupported = rules.via_anywhere ||
+        std::ranges::any_of(options.neckdown, [&](const auto& nd) { return nd.net == 0 || nd.net == net; }) ||
+        std::ranges::any_of(options.zones, [&](const auto& z) { return !z.keepout && z.net == net; });
+    for (const auto& it : board.items)
+      if (it.net == net) entry.copper_boxes.push_back(geom::bbox(it));
+
+    const auto nr = options.net_regions.find(net);
+    const auto mask = build_region_mask(current, nr == options.net_regions.end() ? options.regions : nr->second);
+    const auto nd = options.net_layer_dirs.find(net);
+    const auto& dirs = nd == options.net_layer_dirs.end() ? options.layer_dirs : nd->second;
+    const bool asymmetric = std::ranges::any_of(dirs, [](std::uint8_t bits) {
+      return (bits & 15) != (bits >> 4);
+    });
+    std::vector<std::vector<std::int32_t>> cells(entry.groups.size());
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+      for (const auto item : entry.groups[i].members)
+        cells_of_item(current, board.items[item], cells[i], false);
+      std::ranges::sort(cells[i]);
+      cells[i].erase(std::unique(cells[i].begin(), cells[i].end()), cells[i].end());
+    }
+
+    // Rebuild to remove only authorised foreign copper. Masking soft cells in
+    // place would leave their overlaps and their via halos behind.
+    std::vector<Item> retained;
+    if (!unsupported && options.allow_rip && Clock::now() < deadline) {
+      retained.reserve(board.items.size());
+      for (const auto& item : board.items)
+        if (item.net == net || !removable(item)) retained.push_back(item);
+    }
+    Grid fixed;
+    const bool rebuilt = !retained.empty() && retained.size() < board.items.size();
+    if (rebuilt) {
+      entry.removed_items = board.items.size() - retained.size();
+      fixed = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+      build(fixed, retained, rules);
+    }
+
+    const auto search = [&](const Grid& grid) {
+      std::vector matrix(cells.size(), std::vector<Reach>(cells.size(), Reach::Unsupported));
+      if (unsupported) return matrix;
+      const auto eligible = [&](int c) {
+        const auto word = grid.cells[c];
+        const auto occ = cell_word_occ(word);
+        return (entry.layers & (1u << grid.cell_layer(c))) && (mask.empty() || mask[c]) &&
+               (occ == net || (!occ && !cell_word_fixed(word)));
+      };
+      std::vector<std::vector<std::int32_t>> terminals = cells;
+      for (auto& group : terminals)
+        std::erase_if(group, [&](int c) { return !eligible(c); });
+      for (std::size_t target = 0; target < terminals.size(); ++target) {
+        const std::size_t first = asymmetric ? 0 : target + 1;
+        if (first == terminals.size()) break;
+        if (terminals[target].empty()) {
+          std::fill(matrix[target].begin(), matrix[target].end(), Reach::Unrepresented);
+          continue;
+        }
+        if ((max_cells && settled >= max_cells) || Clock::now() >= deadline) {
+          std::fill(matrix[target].begin(), matrix[target].end(), Reach::Budget);
+          continue;
+        }
+        FieldSpec spec;
+        spec.grid = &grid;
+        spec.net = static_cast<std::uint8_t>(net);
+        spec.allow_rip = false;
+        spec.allow_via = options.allow_via;
+        spec.allowed_layers = entry.layers;
+        spec.allow = mask.empty() ? nullptr : mask.data();
+        spec.layer_dirs = dirs;
+        // One field covers all other clusters. With two clusters a settled
+        // source is sufficient and the same field can stop at its distance.
+        if (terminals.size() == 2) spec.sources = terminals[1 - target];
+        FieldLimit limit{state, max_cells ? max_cells - settled : 0, deadline};
+        spec.diagnostics = &limit;
+        std::ranges::fill(state, FieldCell::Unseen);
+        FieldStats stats;
+        compute_field(spec, terminals[target], dist.data(), false, &stats);
+        settled += stats.relaxations;
+        for (std::size_t from = first; from < terminals.size(); ++from) {
+          if (from == target) continue;
+          const auto& source = terminals[from];
+          Reach result = Reach::No;
+          if (source.empty()) result = Reach::Unrepresented;
+          else if (std::ranges::any_of(source, [&](int c) { return state[c] == FieldCell::Settled; }))
+            result = Reach::Yes;
+          else if (stats.capped) result = Reach::Budget;
+          else if (std::ranges::any_of(source, [&](int c) { return state[c] == FieldCell::Overflow; }))
+            result = Reach::Overflow;
+          matrix[target][from] = result;
+        }
+      }
+      if (asymmetric)
+        for (std::size_t a = 0; a < terminals.size(); ++a)
+          for (std::size_t b = a + 1; b < terminals.size(); ++b) {
+            const auto reverse = matrix[b][a];
+            if (reverse == Reach::Yes || (matrix[a][b] == Reach::No && reverse != Reach::No))
+              matrix[a][b] = reverse;
+          }
+      return matrix;
+    };
+    const auto on_board = search(current);
+    const auto relaxed = rebuilt ? search(fixed) : on_board;
+    for (std::size_t a = 0; a < cells.size(); ++a)
+      for (std::size_t b = a + 1; b < cells.size(); ++b)
+        entry.pairs.push_back({a, b, on_board[a][b],
+                               on_board[a][b] == Reach::Yes ? Reach::Yes : relaxed[a][b]});
+    entry.cut_eligible = !unsupported && entry.layers &&
+        std::ranges::any_of(entry.pairs, [](const Pair& p) { return p.fixed == Reach::Yes; });
+    nets.push_back(std::move(entry));
+  }
+
+  struct Cut {
+    bool x_axis;
+    int index;
+    unsigned layers;
+    int capacity;
+    std::array<int, kMaxLayers> per_layer;
+    std::vector<std::size_t> demand;
+  };
+  std::vector<Cut> cuts;
+  const auto eligible_nets = std::ranges::count_if(nets, &Net::cut_eligible);
+  bool cuts_complete = eligible_nets < 2;
+  nm spacing = 0;
+  if (eligible_nets >= 2 && Clock::now() < deadline) {
+    std::array<bool, 255> ignore{};
+    nm clearance = std::numeric_limits<nm>::max();
+    for (const auto& net : nets) {
+      if (!net.cut_eligible) continue;
+      ignore[net.id] = true;
+      clearance = std::min(clearance, net.clearance);
+    }
+    std::vector<Item> retained;
+    for (const auto& item : board.items)
+      if (!ignore[item.net] && !removable(item)) retained.push_back(item);
+    Grid optimistic = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+    Rules cut_rules = rules;
+    cut_rules.clearance = std::min(rules.clearance, clearance);
+    build(optimistic, retained, cut_rules);
+    spacing = std::max<nm>(1, (2 * (rules.track_width / 2) + clearance + rules.grid - 1) / rules.grid);
+    const unsigned all_layers = (1u << current.L) - 1;
+    cuts_complete = true;
+    for (bool x_axis : {true, false}) {
+      const int axis = x_axis ? current.W : current.H;
+      const int cross = x_axis ? current.H : current.W;
+      for (int at = 1; at < axis - 1; ++at) {
+        if (Clock::now() >= deadline) { cuts_complete = false; break; }
+        const nm line = at * rules.grid;
+        std::array<int, 256> demand{};
+        std::vector<std::size_t> crossing;
+        for (std::size_t i = 0; i < nets.size(); ++i) {
+          const auto& net = nets[i];
+          if (!net.cut_eligible) continue;
+          bool lo = false, hi = false, touches = false;
+          for (const auto& box : net.copper_boxes) {
+            const nm start = x_axis ? box.x0 : box.y0, end = x_axis ? box.x1 : box.y1;
+            if (start <= line && end >= line) { touches = true; break; }
+            lo |= end < line;
+            hi |= start > line;
+          }
+          // Require actual pads on both sides. Existing copper intersecting
+          // the cut can provide a crossing by reuse, so omit that net.
+          if (!lo || !hi || touches) continue;
+          lo = hi = false;
+          for (const auto& g : net.groups)
+            for (const auto pad : g.pads) {
+              const auto at_pad = board.items[pad].a;
+              const nm v = x_axis ? at_pad.x : at_pad.y;
+              lo |= v < line;
+              hi |= v > line;
+            }
+          if (!lo || !hi) continue;
+          ++demand[net.layers];
+          crossing.push_back(i);
+        }
+        if (crossing.size() < 2) continue;
+        std::array<int, kMaxLayers> cap{};
+        for (int l = 0; l < current.L; ++l) {
+          nm next = 0;
+          for (int p = 0; p < cross; ++p) {
+            if (p < next) continue;
+            const auto word = optimistic.cells[optimistic.idx(l, x_axis ? at : p, x_axis ? p : at)];
+            if (cell_word_occ(word) || cell_word_fixed(word)) continue;
+            // For equal minimum separation on a line, taking the first
+            // available point leaves the largest possible suffix.
+            ++cap[l];
+            next = p + spacing;
+          }
+        }
+        for (unsigned bit = 1; bit <= all_layers; bit <<= 1)
+          for (unsigned mask = 1; mask <= all_layers; ++mask)
+            if (mask & bit) demand[mask] += demand[mask ^ bit];
+        for (unsigned mask = 1; mask <= all_layers; ++mask) {
+          if (demand[mask] < 2) continue;
+          int capacity = 0;
+          for (int l = 0; l < current.L; ++l)
+            if (mask & (1u << l)) capacity += cap[l];
+          Cut cut{x_axis, at, mask, capacity, cap};
+          bool improves = false;
+          for (const auto i : crossing) {
+            auto& net = nets[i];
+            if (net.layers & ~mask) continue;
+            cut.demand.push_back(i);
+            const auto side = [&](std::size_t group) {
+              const Pt p = board.items[net.groups[group].pads.front()].a;
+              return (x_axis ? p.x : p.y) < line;
+            };
+            for (auto& pair : net.pairs) {
+              if (pair.fixed != Reach::Yes || side(pair.a) == side(pair.b)) continue;
+              if (pair.cut >= 0 && demand[mask] - capacity <=
+                  static_cast<int>(cuts[pair.cut].demand.size()) - cuts[pair.cut].capacity) continue;
+              pair.cut = static_cast<int>(cuts.size());
+              improves = true;
+            }
+          }
+          if (improves) cuts.push_back(std::move(cut));
+        }
+      }
+    }
+  }
+
+  std::ostringstream out;
+  out << "{\n  \"schema\": \"openpda-topology-probe/1\", \"model\": \"configured track raster\","
+      << "\n  \"grid_nm\": " << rules.grid << ", \"phase\": " << json_string(options.phase)
+      << ", \"settled\": " << settled << ", \"cut_scan_complete\": " << (cuts_complete ? "true" : "false")
+      << ", \"minimum_slot_spacing_cells\": " << spacing
+      << ",\n  \"connections\": [";
+  const auto group_json = [&](const ReachGroup& group) {
+    out << '[';
+    for (std::size_t i = 0; i < group.pads.size(); ++i) {
+      const auto pad = group.pads[i];
+      const auto name = pad < board.pad_ids.size() ? board.pad_ids[pad].endpoint : std::to_string(pad);
+      out << (i ? "," : "") << json_string(name);
+    }
+    out << ']';
+  };
+  bool first = true;
+  std::vector<bool> referenced(cuts.size());
+  for (const auto& net : nets) {
+    for (const auto& pair : net.pairs) {
+      const bool cut_overfull = pair.cut >= 0 &&
+          static_cast<int>(cuts[pair.cut].demand.size()) > cuts[pair.cut].capacity;
+      const char* cls = "UNKNOWN";
+      if (pair.fixed == Reach::No) cls = "WALLED";
+      if (pair.fixed == Reach::Budget) cls = "BUDGET";
+      if (pair.fixed == Reach::Unsupported) cls = "UNSUPPORTED";
+      if (pair.fixed == Reach::Yes) cls = cut_overfull ? "CUT_OVERFULL" : "CONGESTION";
+      out << (first ? "" : ",") << "\n    {\"net\": " << json_string(board.net_names[net.id])
+          << ", \"from\": ";
+      group_json(net.groups[pair.a]);
+      out << ", \"to\": ";
+      group_json(net.groups[pair.b]);
+      out << ", \"current\": " << json_string(reach_name[static_cast<int>(pair.current)])
+          << ", \"fixed_only\": " << json_string(reach_name[static_cast<int>(pair.fixed)])
+          << ", \"removed_foreign_items\": " << net.removed_items
+          << ", \"class\": " << json_string(cls) << ", \"cut\": ";
+      if (pair.cut < 0) out << "null";
+      else {
+        out << pair.cut;
+        referenced[pair.cut] = true;
+      }
+      out << '}';
+      first = false;
+    }
+  }
+  out << "\n  ],\n  \"cuts\": [";
+  first = true;
+  for (std::size_t i = 0; i < cuts.size(); ++i) {
+    if (!referenced[i]) continue;
+    const auto& cut = cuts[i];
+    const nm origin = cut.x_axis ? board.origin_x : board.origin_y;
+    out << (first ? "" : ",") << "\n    {\"id\": " << i << ", \"axis\": \"" << (cut.x_axis ? 'x' : 'y')
+        << "\", \"coordinate_nm\": " << origin + cut.index * rules.grid
+        << ", \"demand\": " << cut.demand.size() << ", \"capacity_upper_bound\": " << cut.capacity
+        << ", \"spare_upper_bound\": " << cut.capacity - static_cast<int>(cut.demand.size())
+        << ", \"layers\": {";
+    first = false;
+    bool first_layer = true;
+    for (int l = 0; l < current.L; ++l) {
+      if (!(cut.layers & (1u << l))) continue;
+      out << (first_layer ? "" : ",") << json_string(copper_layer(l, current.L)) << ':' << cut.per_layer[l];
+      first_layer = false;
+    }
+    out << "}, \"nets\": [";
+    for (std::size_t j = 0; j < cut.demand.size(); ++j)
+      out << (j ? "," : "") << json_string(board.net_names[nets[cut.demand[j]].id]);
+    out << "]}";
+  }
+  out << "\n  ]\n}\n";
+  return out.str();
+}
+
 RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) {
   RouteStats stats;
   const auto t_start = Clock::now();
@@ -2264,7 +3110,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   std::vector<std::uint32_t> selected;
   for (std::uint32_t n = 1; n < board.net_names.size(); ++n) {
     const bool is_gnd = n == gnd;
-    if (options.phase == "gnd" ? !is_gnd : is_gnd) continue;
+    if (!options.prune_only && (options.phase == "gnd" ? !is_gnd : is_gnd)) continue;
     if (!options.only_nets.empty()) {
       const auto& name = board.net_names[n];
       if (std::find(options.only_nets.begin(), options.only_nets.end(), name) ==
@@ -2280,12 +3126,34 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   }
   if (selected.size() > 250) throw std::runtime_error("router: at most 254 nets");
 
+  const auto can_edit = [&](const Item& item) {
+    if (item.fixed() || item.net == 0) return false;
+    if (!options.edit_uids.empty() && item.uid &&
+        std::find(options.edit_uids.begin(), options.edit_uids.end(), item.uid) ==
+            options.edit_uids.end()) return false;
+    if (options.only_nets.empty() && options.rip_nets.empty()) return true;
+    if (std::find(selected.begin(), selected.end(), item.net) != selected.end()) return true;
+    return !options.prune_only &&
+           std::find(options.rip_nets.begin(), options.rip_nets.end(), item.net) !=
+               options.rip_nets.end();
+  };
+
   // --- raster --------------------------------------------------------------
   // Stage timer: the raster, item index, region masks and the per-net styles.
   // The fanout below is deliberately its own (untimed) block, and the cluster
   // build after it is the second half of `build`.
   const auto t_build_raster = Clock::now();
   Grid grid = make_grid(board.width, board.height, rules.grid, rules, board.layers, &board.outlines);
+  if (options.allow_rip) {
+    if (!options.only_nets.empty() || !options.rip_nets.empty()) {
+      grid.protected_nets.fill(true);
+      for (const auto n : selected) grid.protected_nets[n] = false;
+      for (const auto n : options.rip_nets)
+        if (n < grid.protected_nets.size()) grid.protected_nets[n] = false;
+    }
+    grid.editable_uids = options.edit_uids;
+    std::ranges::sort(grid.editable_uids);
+  }
   build(grid, board.items, rules);
 
   ItemIndex index;
@@ -2402,6 +3270,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             continue;
           double slack = 1e30;
           auto consider = [&](const Item& o) {
+            if (!geom::copper_hole_clear(probe, o, rules.copper_to_hole)) return false;
             if (o.net == n || !geom::shares_layer(probe, o)) return true;
             slack = std::min(slack, geom::clearance(probe, o) -
                                         static_cast<double>(
@@ -2558,24 +3427,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   const auto t_build_clusters = Clock::now();
   // Pour islands: one id per cell, 0 = no island.  Filled from the spans that
   // `kicad::parse_zones` produced (validated against the shoelace area).
-  std::vector<std::uint16_t> zone_grid;
-  if (!options.zones.empty()) {
-    zone_grid.assign(static_cast<std::size_t>(grid.L) * static_cast<std::size_t>(grid.N), 0);
-    for (std::size_t k = 0; k < options.zones.size(); ++k) {
-      const ZoneIsland& z = options.zones[k];
-      if (z.layer < 0 || z.layer >= grid.L) continue;
-      const auto id = static_cast<std::uint16_t>(k + 1);
-      const std::size_t base = static_cast<std::size_t>(z.layer) * grid.N;
-      for (const auto& sp : z.spans) {
-        if (sp[0] < 0 || sp[0] >= grid.H) continue;
-        const int a = std::max(sp[1], 0);
-        const int b = std::min(sp[2], grid.W - 1);
-        if (a > b) continue;
-        const std::size_t row = base + static_cast<std::size_t>(sp[0]) * grid.W;
-        std::fill_n(zone_grid.begin() + static_cast<std::ptrdiff_t>(row + a), b - a + 1, id);
-      }
-    }
-  }
+  const auto zone_grid = make_zone_grid(grid, options);
 
   std::unordered_set<std::uint32_t> zone_nets;
   for (const ZoneIsland& z : options.zones)
@@ -2706,7 +3558,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   // Rip price used when a repair is itself allowed to cut (see `revive` below).
   std::uint32_t repair_rip_pen = 1'000u;
   auto repair_net = [&](std::uint32_t vnet, const Rect& win, bool may_rip = false,
-                        std::vector<std::uint32_t>* victims_out = nullptr) -> bool {
+                        std::vector<std::uint32_t>* victims_out = nullptr,
+                        bool check_source_component = false) -> bool {
     if (vnet == 0) return true;
     std::vector<std::int32_t> tgt, src_cells, path;
     std::vector<Item> copper;
@@ -2757,11 +3610,13 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       sp.allow_rip = true;  // the rip is governed by `rip_pen` above
       sp.allow = allow_for(vnet);
       sp.layer_dirs = dirs_for(vnet);
+      sp.layer_costs = options.layer_costs;
       sp.sources = std::span<const std::int32_t>(src_sorted);
       // First tries stay local; later tries get the whole board, because the
       // bridge often has to go around the new track and 6 mm is not enough.
       sp.window = (attempt >= 2) ? Rect{1, 1, 0, 0} : win;
 
+      if (check_source_component && source_component_excludes_targets(sp, tgt)) return false;
       FieldStats fs;
       compute_field(sp, tgt, ldist.data(), options.use_gpu, &fs);
       ++stats.fields;
@@ -2793,13 +3648,15 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             (here_occ != 0 && here_occ != vnet) ? pen + cell_word_hist(here) : 0;
         auto nb = [&](int cx, int cy, int cl, std::uint32_t w) {
           if (cx < 0 || cy < 0 || cx >= grid.W || cy >= grid.H) return;
-          if (cl != layer &&
-              !via_legal_here(grid, static_cast<std::uint8_t>(vnet), rem, true))
+          if (cl == layer && !direction_allowed(sp.layer_dirs[layer], cx - x, cy - y)) return;
+          if (cl != layer && (!options.allow_via ||
+              !via_legal_here(grid, static_cast<std::uint8_t>(vnet), rem, true)))
             return;
           if (((allowed_layers_for(vnet, options) >> cl) & 1u) == 0) return;
           const int idx = grid.idx(cl, cx, cy);
           if (ldist[idx] == kDistInf) return;
-          const std::uint32_t c = w + entry_here;
+          const std::uint64_t c = (cl == layer ? w * sp.layer_costs[layer] : w) +
+                                  static_cast<std::uint64_t>(entry_here);
           if (ldist[idx] + c != ldist[cur]) return;
           if (ldist[idx] < nd) {
             nd = ldist[idx];
@@ -2853,7 +3710,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           }
           if (o.net == it.net || !geom::shares_layer(it, o)) continue;
           if (!geom::clear_enough(it, o, needed_clearance(it, o, rules.clearance))) {
-            if (!may_rip || o.fixed() || o.net == 0) {
+            if (!may_rip || !can_edit(o)) {
               bad = true;
               break;
             }
@@ -2910,7 +3767,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
     if (vnet == 0) return true;
     if (clusters_of(index, vnet).size() < 2) return true;
     if (repair_net(vnet, win)) return true;          // free bridge: no ripping
-    if (!options.allow_rip) return false;            // additive run: stop here
+    if (!options.allow_rip || !options.allow_via) return false;
     if (depth <= 0 || revive_budget <= 0) return false;
 
     const std::vector<Item> snapshot = board.items;
@@ -2979,7 +3836,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
     for (const auto i : cand) {
       ++n_cand;
       const Item& src = board.items[i];
-      if (src.net == net || src.kind != Kind::Segment) continue;
+      if (src.net == net || src.kind != Kind::Segment || !can_edit(src)) continue;
       ++n_seg;
       if ((src.layer_mask & static_cast<std::uint8_t>(src.layer_mask - 1)) != 0) continue;
       const int from = first_layer(src.layer_mask);
@@ -3042,6 +3899,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         it.b = y;
         it.radius = src.radius;
         it.legacy = src.legacy;
+        it.replaces = src.uid ? src.uid : src.replaces;
         it.uid = 0;
         bundle.push_back(it);
       };
@@ -3075,6 +3933,10 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         for (const auto oi : near) {
           if (oi == i) continue;
           const Item& o = board.items[oi];
+          if (!geom::copper_hole_clear(it, o, rules.copper_to_hole)) {
+            ok = false;
+            break;
+          }
           if (o.net == it.net || !geom::shares_layer(it, o)) continue;
           if (!geom::clear_enough(it, o, needed_clearance(it, o, rules.clearance))) {
             ok = false;
@@ -3132,6 +3994,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   DistPlane dist(plane);
   std::vector<std::int32_t> target_cells;
   std::vector<std::int32_t> source_cells;
+  std::vector<std::uint64_t> source_bits;
   std::vector<std::uint32_t> nearby;
 
   // --- incumbent -----------------------------------------------------------
@@ -3525,6 +4388,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         spec.permissive_via = options.permissive_via;
         spec.allow = allow_for(net);
         spec.layer_dirs = dirs_for(net);
+        spec.layer_costs = options.layer_costs;
 
         // A pad that sits inside a copper pour belongs to two clusters at once:
         // the pad's own and the pour island's.  The pour's cell set therefore
@@ -3536,14 +4400,22 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         {
           std::vector<std::int32_t> mine;
           for (const auto i : groups[src]) cached_cells(grid, index, board.items, i, mine, false);
-          std::sort(mine.begin(), mine.end());
-          mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
-          const auto in_mine = [&](std::int32_t c) {
-            return std::binary_search(mine.begin(), mine.end(), c);
-          };
-          target_cells.erase(
-              std::remove_if(target_cells.begin(), target_cells.end(), in_mine),
-              target_cells.end());
+          const std::size_t words = (plane + 63) / 64;
+          if (target_cells.size() >= 32'768 && mine.size() >= 64 &&
+              words <= 4 * target_cells.size()) {
+            source_bits.resize(words);
+            for (const int c : mine) source_bits[c >> 6] |= std::uint64_t{1} << (c & 63);
+            std::erase_if(target_cells, [&](int c) {
+              return ((source_bits[c >> 6] >> (c & 63)) & 1u) != 0;
+            });
+            for (const int c : mine) source_bits[c >> 6] = 0;
+          } else {
+            std::sort(mine.begin(), mine.end());
+            mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+            std::erase_if(target_cells, [&](int c) {
+              return std::binary_search(mine.begin(), mine.end(), c);
+            });
+          }
         }
         if (target_cells.empty()) {
           // Every target cell is already covered by the source cluster: there is
@@ -3752,7 +4624,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
               if (((spec.allowed_layers >> cl) & 1u) == 0) return;
               const int idx = grid.idx(cl, cx, cy);
               if (dist[idx] == kDistInf) return;
-              const std::uint32_t cost = w + entry_here;
+              const std::uint64_t cost = (cl == layer ? w * spec.layer_costs[layer] : w) +
+                                         static_cast<std::uint64_t>(entry_here);
               if (dist[idx] + cost == dist[cur] && dist[idx] < next_d) {
                 next_d = dist[idx];
                 next = idx;
@@ -3866,7 +4739,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
                                    needed_clearance(item, other, rules.clearance)))
               continue;
             const double d = geom::clearance(item, other);
-            if (other.fixed() || other.net == 0) {
+            if (!can_edit(other)) {
               rejected = true;
               reject_reason =
                   "fixed pad net " + std::to_string(other.net) + " at (" +
@@ -4288,7 +5161,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       for (int attempt = 0; attempt < 4; ++attempt) {
         if (clusters_of(index, n).size() < 2) break;
         const int before_n = open_of(n);
-        if (!repair_net(n, Rect{1, 1, 0, 0})) break;
+        if (!repair_net(n, Rect{1, 1, 0, 0}, false, nullptr, options.stitch_source_proof)) break;
         refresh_clusters(n);
         if (open_of(n) >= before_n) break;
         ++stitched;
@@ -4363,6 +5236,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
                 d2 = std::min(d2, dx * dx + dy * dy);
               }
             }
+            if (options.plan_topology)
+              out.push_back(Failing{n, groups[i], groups[j], std::sqrt(std::max(0.0, d2))});
             if (d2 < best) {
               best = d2;
               ba = i;
@@ -4370,10 +5245,18 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             }
           }
         }
-        out.push_back(Failing{n, groups[ba], groups[bb], std::sqrt(std::max(0.0, best))});
+        if (!options.plan_topology)
+          out.push_back(Failing{n, groups[ba], groups[bb], std::sqrt(std::max(0.0, best))});
       }
+      const auto rank = [&](std::uint32_t net) {
+        return std::ranges::find(options.net_order, board.net_names[net]) - options.net_order.begin();
+      };
       std::stable_sort(out.begin(), out.end(),
-                       [](const Failing& x, const Failing& y) { return x.gap < y.gap; });
+                       [&](const Failing& x, const Failing& y) {
+        if (options.plan_topology && !options.net_order.empty() && rank(x.net) != rank(y.net))
+          return rank(x.net) < rank(y.net);
+        return x.gap < y.gap;
+      });
       return out;
     };
 
@@ -4408,7 +5291,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           if (o.net == it.net || !geom::shares_layer(it, o)) continue;
           if (geom::clear_enough(it, o, needed_clearance(it, o, rules.clearance)))
             continue;
-          if (o.fixed() || o.net == 0) {
+          if (!can_edit(o)) {
             ok = false;
             if (bad != nullptr) bad->push_back(it);
             continue;
@@ -4432,7 +5315,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
                                 const std::uint8_t* base_mask, int attempts,
                                 const TraceStyle& style, CandidatePath& out,
                                 std::vector<std::uint32_t>& rips,
-                                std::vector<std::uint32_t>& rip_nets) -> bool {
+                                std::vector<std::uint32_t>& rip_nets,
+                                const std::uint8_t* via_mask = nullptr) -> bool {
       std::vector<std::uint8_t> scratch;
       const std::uint8_t* mask = base_mask;
       const std::size_t plane = static_cast<std::size_t>(grid.L) * grid.N;
@@ -4443,16 +5327,24 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       const int rad = 1;
       for (int attempt = 0; attempt < attempts; ++attempt) {
         if (!field_candidate(grid, rules, options, net, tgt, src, rip_pen, allow_rip, via,
-                             layers, mask, dirs_for(net), !options.plan_strict_via,
-                             style, out))
+                             layers, mask, dirs_for(net),
+                             !options.plan_strict_via && (!options.plan_topology || allow_rip),
+                             style, out, via_mask,
+                             options.plan_topology ? t_plan + std::chrono::duration_cast<Clock::duration>(
+                                 std::chrono::duration<double>(options.plan_time_s)) : Clock::time_point::max()))
           return false;
         // The corridor/region masks filter cells; a straight run between two
         // allowed cells can still leave a non-convex region at a corner.
         const std::uint8_t* region = allow_for(net);
-        for (const auto& it : out.copper)
+        for (const auto& it : out.copper) {
           if (!item_inside_mask(grid, it, region)) return false;
+          if (options.plan_topology &&
+              !geom::outline_clear(it, board.outlines, board.width, board.height, rules.edge_clearance))
+            return false;
+        }
         std::vector<Item> bad;
-        if (scan_rips(out.copper, rips, rip_nets, &bad)) return true;
+        if (scan_rips(out.copper, rips, rip_nets, &bad))
+          return !options.plan_topology || allow_rip || rips.empty();
         if (bad.empty()) return false;
         if (std::getenv("OPENPDA_PLAN_DEBUG"))
           for (const Item& b : bad)
@@ -4586,6 +5478,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         std::vector<std::uint32_t> rips;
         std::vector<std::uint32_t> rip_nets;
         std::uint32_t vias = 0;
+        std::vector<int> branches;
       };
       int accepted_rounds = 0;
       const bool legal_only = options.plan_legal_only || !options.allow_rip;
@@ -4597,18 +5490,235 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
               std::to_string(conns.size()) + " failing connection(s)");
 
         CoarseGrid cg;
-        if (!options.plan_no_corridor) cg = make_coarse(grid, NM_PER_MM, rules);
+        if (!options.plan_no_corridor && !options.plan_topology) cg = make_coarse(grid, NM_PER_MM, rules);
 
         std::vector<PlanCand> cands;
+        std::vector<double> branch_costs;
+        std::vector<int> item_branch(board.items.size(), -1);
+        const auto physical_resources = [&](std::span<const std::uint32_t> items) {
+          std::vector<int> resources;
+          for (const auto id : items) {
+            if (item_branch[id] < 0) {
+              auto branch = physical_branch(board, index, id);
+              std::ranges::sort(branch);
+              const auto impact = branch_impact(board, board.items[id].net, branch);
+              const int resource = static_cast<int>(branch_costs.size());
+              // A small mobilisation price, plus copper length and pad pairs
+              // that must be recovered. The original UID allow-list still
+              // controls every actual removal.
+              double price = branch_price(branch_length_mm(board, branch), impact.pairs);
+              if (impact.pairs) {
+                const auto deadline = std::min(Clock::now() + std::chrono::milliseconds(250),
+                    t_plan + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.plan_time_s)));
+                const auto alternate = branch_alternative(board, rules, options, styles[board.items[id].net],
+                                                            board.items[id].net, branch, impact, deadline);
+                if (alternate) ++stats.topology_branch_alternates;
+                else ++stats.topology_branch_unresolved;
+                price += alternate.value_or(.5);
+              }
+              branch_costs.push_back(price);
+              for (const auto member : branch) item_branch[member] = resource;
+            }
+            resources.push_back(item_branch[id]);
+          }
+          std::ranges::sort(resources);
+          resources.erase(std::unique(resources.begin(), resources.end()), resources.end());
+          return resources;
+        };
+        std::vector<int> net_candidates(board.net_names.size());
         int examined = 0;
         for (std::size_t gi = 0; gi < conns.size(); ++gi) {
           if (examined >= options.plan_nets || out_of_budget()) break;
-          ++examined;
           const Failing& c = conns[gi];
+          if (options.plan_topology && net_candidates[c.net] >= options.plan_candidates) continue;
+          ++examined;
           std::vector<std::int32_t> src, tgt;
           for (const auto i : c.a) cached_cells(grid, index, board.items, i, src, false);
           for (const auto i : c.b) cached_cells(grid, index, board.items, i, tgt, false);
           if (src.empty() || tgt.empty()) continue;
+
+          if (options.plan_topology) {
+            ++stats.topology_examined;
+            const int max_made = options.plan_candidates - net_candidates[c.net];
+            const auto allowed = allowed_layers_for(c.net, options) & layers_mask(grid.L);
+            const auto dirs = dirs_for(c.net);
+            const auto* region = allow_for(c.net);
+            const std::uint32_t via_cost = std::max(1u, options.via_cost);
+            const bool reverse_allowed = std::ranges::any_of(dirs, [](std::uint8_t m) {
+              return (m & 15) != (m >> 4);
+            });
+            std::vector<std::vector<std::int32_t>> paths;
+            std::set<std::vector<int>> realised;
+            const auto add = [&](CandidatePath& cp, std::vector<std::uint32_t>& rips,
+                                 std::vector<std::uint32_t>& rip_nets) {
+              if (std::ranges::find(paths, cp.cells) != paths.end()) return false;
+              auto branches = physical_resources(rips);
+              if (branches.size() > 3) return false;
+              paths.push_back(std::move(cp.cells));
+              cands.push_back(PlanCand{c.net, static_cast<int>(c.net), std::move(cp.copper),
+                                       std::move(rips), std::move(rip_nets), cp.vias, std::move(branches)});
+              ++stats.plan_candidates;
+              ++net_candidates[c.net];
+              return true;
+            };
+            const auto full_board = [&](bool rip, std::uint32_t price, const std::uint8_t* mask = nullptr) {
+              CandidatePath cp;
+              std::vector<std::uint32_t> rips, victims;
+              if (make_with_repair(c.net, tgt, src, options.rip_pen, rip, price, allowed,
+                                   mask, 3, styles[c.net], cp, rips, victims) ||
+                  (reverse_allowed && make_with_repair(c.net, src, tgt, options.rip_pen, rip, price,
+                                                       allowed, mask, 3, styles[c.net], cp, rips, victims)))
+                add(cp, rips, victims);
+            };
+            const auto unrestricted = [&](bool rip) {
+              full_board(rip, via_cost);
+              if (!options.plan_no_corridor) return;
+              std::vector<std::uint8_t> mask(grid.cells.size());
+              for (int attempt = 1; attempt <= max_made * 2 && !paths.empty() &&
+                   static_cast<int>(paths.size()) < max_made && !out_of_budget(); ++attempt) {
+                std::ranges::fill(mask, 1);
+                const auto& path = paths[(attempt - 1) % paths.size()];
+                const int centre = path[path.size() * (1 + attempt % 3) / 4];
+                const int x = grid.cell_x(centre), y = grid.cell_y(centre), l = grid.cell_layer(centre);
+                const int radius = 1 + attempt / 3;
+                for (int yy = std::max(0, y - radius); yy <= std::min(grid.H - 1, y + radius); ++yy)
+                  for (int xx = std::max(0, x - radius); xx <= std::min(grid.W - 1, x + radius); ++xx)
+                    mask[grid.idx(l, xx, yy)] = 0;
+                const auto price = attempt % 2 ? via_cost * 2u : std::max(1u, via_cost / 4u);
+                full_board(rip, price, mask.data());
+              }
+            };
+            const auto corridors = [&](bool rip, const Grid& layout) {
+              std::vector<std::uint8_t> passable(grid.cells.size());
+              for (int l = 0; l < grid.L; ++l) {
+                if (!(allowed & (1u << l))) continue;
+                for (int at = l * grid.N; at < (l + 1) * grid.N; ++at) {
+                  const auto word = layout.cells[at];
+                  const auto occ = cell_word_occ(word);
+                  passable[at] = (!region || region[at]) && occ != kOccConflict &&
+                      (occ == c.net || (!cell_word_fixed(word) && (!occ || rip)));
+                }
+              }
+              std::vector<std::uint8_t> vias;
+              if (options.allow_via) {
+                vias.resize(grid.N);
+                for (int rem = 0; rem < grid.N; ++rem) {
+                  bool conflict = false;
+                  for (int l = 0; l < grid.L; ++l)
+                    conflict |= layout.cell_occ(l * grid.N + rem) == kOccConflict;
+                  vias[rem] = !conflict && via_legal_here(layout, static_cast<std::uint8_t>(c.net), rem,
+                                                         rip && !options.plan_strict_via);
+                }
+              }
+              auto portals = make_portals(grid, rules, passable, vias, dirs, options.plan_connected);
+              std::vector<int> from, to;
+              if (!options.plan_connected) {
+                for (int i : src)
+                  if (passable[i]) from.push_back(coarse_of(portals.coarse, grid, i));
+                for (int i : tgt)
+                  if (passable[i]) to.push_back(coarse_of(portals.coarse, grid, i));
+                for (auto* cells : {&from, &to}) {
+                  std::ranges::sort(*cells);
+                  cells->erase(std::unique(cells->begin(), cells->end()), cells->end());
+                }
+                if (from.empty() || to.empty()) return;
+              }
+              std::set<std::vector<int>> tried;
+              std::vector<std::uint8_t> mask, via_mask;
+              for (int attempt = 0; attempt < std::min(24, 4 * max_made) &&
+                   static_cast<int>(paths.size()) < max_made && !out_of_budget(); ++attempt) {
+                CoarsePath channel;
+                const bool reverse = reverse_allowed && (attempt % 2);
+                const auto coarse_via = std::max(1u, attempt % 3 == 1 ? via_cost / 4u : via_cost);
+                const bool found = options.plan_connected
+                    ? portal_route(portals, reverse ? tgt : src, reverse ? src : tgt,
+                                   coarse_via, options.layer_costs, channel)
+                    : coarse_route(portals.coarse, reverse ? to : from, reverse ? from : to,
+                                   allowed, coarse_via, channel, &portals, &options.layer_costs);
+                if (!found) {
+                  if (reverse_allowed) continue;
+                  break;
+                }
+                // Keep a shared bottleneck usable. The penalty is a preference
+                // that diversifies later routes, while every retained path
+                // participates in the same conflict-graph optimisation.
+                if (channel.cells.size() > 2)
+                  coarse_add_history(portals.coarse, std::span(channel.cells).subspan(1, channel.cells.size() - 2),
+                                     60);
+                if (!tried.insert(options.plan_connected ? channel.components : channel.cells).second) continue;
+                ++stats.topology_corridors;
+                const auto key = topology_signature(portals, channel.cells);
+                portal_mask(portals, grid, channel, mask, via_mask);
+                if (!options.plan_connected)
+                  for (std::size_t i = 0; i < mask.size(); ++i) mask[i] &= passable[i];
+                else
+                  for (std::size_t i = 0; i < vias.size(); ++i) via_mask[i] &= vias[i];
+                const auto refine = [&] {
+                  CandidatePath cp;
+                  std::vector<std::uint32_t> rips, victims;
+                  if (!make_with_repair(c.net, reverse ? src : tgt, reverse ? tgt : src,
+                                        options.rip_pen, rip, via_cost, allowed, mask.data(), 3,
+                                        styles[c.net], cp, rips, victims, via_mask.data())) return false;
+                  std::vector<int> fine_tiles;
+                  for (int at : cp.cells) {
+                    const int tile = coarse_of(portals.coarse, grid, at);
+                    if (fine_tiles.empty() || fine_tiles.back() != tile) fine_tiles.push_back(tile);
+                  }
+                  if (topology_signature(portals, fine_tiles) != key ||
+                      (!realised.insert(key).second && !options.plan_connected)) return false;
+                  if (!add(cp, rips, victims)) return false;
+                  ++stats.topology_candidates;
+                  return true;
+                };
+                if (!refine() || !options.plan_connected || !options.plan_corridor_only) continue;
+                // Generate nearby variants before spending another corridor.
+                // The same via sites and connected tile components remain in
+                // force. These alternatives share less space with other nets
+                // than an unrestricted search for topologically diverse paths.
+                const auto first_path = paths.back();
+                for (int nudge = 1; nudge <= 7 && static_cast<int>(paths.size()) < max_made &&
+                     !out_of_budget(); ++nudge) {
+                  const int at = first_path[first_path.size() * nudge / 8];
+                  if (!mask[at]) continue;
+                  mask[at] = 0;
+                  refine();
+                  mask[at] = 1;
+                }
+              }
+            };
+            if (!options.plan_corridor_only) unrestricted(false);
+            if (!options.plan_no_corridor && static_cast<int>(paths.size()) < max_made && !out_of_budget()) {
+              std::optional<Grid> reserved;
+              if (options.plan_connected) {
+                for (const auto& path : cands) {
+                  if (path.net == c.net || !path.rips.empty()) continue;
+                  if (!reserved) reserved = grid;
+                  for (const auto& item : path.copper) mark(*reserved, item, rules);
+                }
+              }
+              if (reserved) corridors(false, *reserved);
+              if (reserved && paths.empty() && options.plan_corridor_only) {
+                *reserved = grid;
+                std::vector<bool> anchored(board.net_names.size());
+                for (const auto& path : cands) {
+                  if (path.net == c.net || !path.rips.empty() || anchored[path.net]) continue;
+                  for (const auto& item : path.copper) mark(*reserved, item, rules);
+                  anchored[path.net] = true;
+                }
+                corridors(false, *reserved);
+              }
+              if (static_cast<int>(paths.size()) < max_made && !out_of_budget()) corridors(false, grid);
+            }
+            if (!legal_only && static_cast<int>(paths.size()) < max_made && !out_of_budget()) {
+              if (!options.plan_corridor_only) unrestricted(true);
+              if (!options.plan_no_corridor && static_cast<int>(paths.size()) < max_made && !out_of_budget())
+                corridors(true, grid);
+            }
+            stats.topology_connections += !realised.empty();
+            stats.topology_classes += realised.size();
+            if (paths.size() >= 3) ++stats.topology_three_candidates;
+            continue;
+          }
 
           std::vector<std::uint8_t> mask;
           bool have_corridor = false;
@@ -4700,8 +5810,10 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         auto conflicts = [&](const PlanCand& x, const PlanCand& y) {
           if (x.net == y.net) return false;
           for (const auto& a : x.copper) {
-            const Rect ba = geom::bbox(a);
+            Rect ba = geom::bbox(a);
+            if (options.plan_topology) ba.grow(query_reach(rules));
             for (const auto& b : y.copper) {
+              if (options.plan_topology && !holes_clear(a, b, rules)) return true;
               if (!geom::shares_layer(a, b)) continue;
               if (!ba.overlaps(geom::bbox(b))) continue;
               if (!geom::clear_enough(a, b, needed_clearance(a, b, rules.clearance)))
@@ -4714,30 +5826,47 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         SelectProblem sp;
         sp.lambda = std::max(0.0, options.plan_lambda);
         sp.mu = 0.02;
-        sp.resource_cost.assign(board.items.size(), 1.0);
+        sp.exact_nogoods = options.plan_topology;
+        sp.shared_resources = options.plan_topology;
+        if (options.plan_topology) sp.resource_cost = std::move(branch_costs);
+        else sp.resource_cost.assign(board.items.size(), 1.0);
         for (const auto& pc : cands) {
           SelectCandidate sc;
           sc.group = pc.group;
           sc.value = 1.0;
           sc.vias = pc.vias;
-          sc.uses.reserve(pc.rips.size());
-          for (const auto r : pc.rips) sc.uses.push_back(static_cast<int>(r));
-          std::sort(sc.uses.begin(), sc.uses.end());
+          if (options.plan_topology) sc.uses = pc.branches;
+          else {
+            sc.uses.reserve(pc.rips.size());
+            for (const auto r : pc.rips) sc.uses.push_back(static_cast<int>(r));
+            std::sort(sc.uses.begin(), sc.uses.end());
+          }
           sp.candidates.push_back(std::move(sc));
         }
         int conflict_pairs = 0;
         for (std::size_t i = 0; i < cands.size(); ++i)
-          for (std::size_t j = i + 1; j < cands.size(); ++j)
+          for (std::size_t j = i + 1; j < cands.size(); ++j) {
+            if (options.plan_topology && cands[i].net != cands[j].net) ++stats.topology_cross_pairs;
             if (conflicts(cands[i], cands[j])) {
               ++conflict_pairs;
               sp.candidates[i].conflicts.push_back(static_cast<int>(j));
               sp.candidates[j].conflicts.push_back(static_cast<int>(i));
             }
+          }
         stats.plan_conflicts += static_cast<std::uint64_t>(conflict_pairs);
 
         bool improved = false;
-        SelectResult res = select_candidates(sp);
+        const auto solve = [&] {
+          auto res = select_candidates(sp);
+          if (options.plan_topology && res.proven_optimal) ++stats.topology_exact_solves;
+          return res;
+        };
+        SelectResult res = solve();
         stats.plan_objective = res.objective;
+        std::vector<Item> best_outlet_board;
+        std::tuple<int, int, OutletImpact, int, nm> best_outlet_rank;
+        std::size_t ranked_paths = 0, ranked_rips = 0;
+        double ranked_objective = 0;
         for (int attempt = 0; attempt < options.plan_cegar; ++attempt) {
           if (res.chosen.empty() || out_of_budget()) break;
           ++stats.plan_cegar;
@@ -4785,7 +5914,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           if (!batch_legal) {
             if (options.verbose) log("  plan commit rejected: new copper conflicts");
             sp.nogoods.push_back(res.chosen);
-            res = select_candidates(sp);
+            res = solve();
             continue;
           }
           board.items.swap(kept);
@@ -4810,18 +5939,44 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           // the later prune can turn it into a regression (measured: bare
           // 4-layer 44 -> 44 "kept" ended at 58 against 57 for the plain run).
           // A batch may never add clearance violations either.
-          const bool better = s1.open < s0.open && s1.violations <= s0.violations;
+          bool better = s1.open < s0.open && s1.violations <= s0.violations;
+          OutletImpact outlet;
+          if (better && options.plan_topology) {
+            auto affected = victims;
+            for (const int ci : res.chosen) affected.push_back(cands[ci].net);
+            std::ranges::sort(affected);
+            affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
+            Board original = board;
+            original.items = before;
+            bool joined = false;
+            better = preserves_connections(original, board, rules, options, affected, &joined) &&
+                     joined && valid_candidate_geometry(board, rules, options);
+            if (better && options.protect_last_outlet) {
+              outlet = nearby_outlet_impact(original, board, rules, options, affected);
+              better = !outlet.blocked;
+            }
+          }
           if (options.verbose)
             log("  plan commit " + std::to_string(attempt) + ": " +
                 std::to_string(res.chosen.size()) + " path(s), " +
                 std::to_string(rip_set.size()) + " rip(s), open " +
                 std::to_string(s0.open) + "->" + std::to_string(s1.open) +
-                (better ? " (kept)" : " (rejected)"));
-          if (better) {
+                (better ? " (passes gates)" : " (rejected)"));
+          if (better && !options.protect_last_outlet) {
             stats.plan_selected += res.chosen.size();
             stats.plan_ripped += rip_set.size();
             improved = true;
             break;
+          }
+          if (better) {
+            const auto rank = std::tuple{s1.open, s1.violations, outlet, s1.vias, s1.length};
+            if (best_outlet_board.empty() || rank < best_outlet_rank) {
+              best_outlet_rank = rank;
+              best_outlet_board = board.items;
+              ranked_paths = res.chosen.size();
+              ranked_rips = rip_set.size();
+              ranked_objective = res.objective;
+            }
           }
 
           board.items = before;
@@ -4829,7 +5984,19 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           index.build(board.items, 2 * NM_PER_MM);
           for (const auto n : selected) refresh_clusters(n);
           sp.nogoods.push_back(res.chosen);
-          res = select_candidates(sp);
+          res = solve();
+        }
+        if (!best_outlet_board.empty()) {
+          board.items = std::move(best_outlet_board);
+          build(grid, board.items, rules);
+          index.build(board.items, 2 * NM_PER_MM);
+          for (const auto n : selected) refresh_clusters(n);
+          stats.plan_selected += ranked_paths;
+          stats.plan_ripped += ranked_rips;
+          stats.plan_objective = ranked_objective;
+          stats.topology_outlet_loss += std::get<2>(best_outlet_rank).lost;
+          stats.topology_outlet_detour += std::get<2>(best_outlet_rank).extra_cost;
+          improved = true;
         }
         if (improved) {
           ++accepted_rounds;
@@ -5041,7 +6208,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             if (o.net == item.net || !geom::shares_layer(item, o)) continue;
             if (geom::clear_enough(item, o, needed_clearance(item, o, rules.clearance)))
               continue;
-            if (o.fixed() || o.net == 0) {
+            if (!can_edit(o)) {
               bad = true;
               if (options.verbose)
                 log("  pack: dropped " + board.net_names[net_i] +
@@ -5287,7 +6454,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         // `legacy` only means "was already on the input board"; the ruin set is
         // exactly the copper this round is allowed to re-plan, so it has to be
         // rippable even when the input was routed.  Pads and other nets stay.
-        if (in_ruin && !it.fixed() && geom::bbox(it).overlaps(region)) {
+        if (in_ruin && can_edit(it) && geom::bbox(it).overlaps(region)) {
           ++removed;
           continue;
         }
@@ -5415,7 +6582,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           if (!rg.pads.empty() || !rg.islands.empty()) continue;
           for (const std::uint32_t m : rg.members) {
             const std::uint32_t board_i = list[m];
-            if (board.items[board_i].fixed()) continue;
+            if (!can_edit(board.items[board_i])) continue;
             drop[board_i] = 1;
             ++removed;
           }
@@ -5594,7 +6761,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         // net are exactly what DRC then reports, and pruning is connectivity
         // neutral by construction (a piece is only removed when nothing holds
         // it, and only trimmed back to a real attachment).
-        if (it.fixed()) {
+        if (!can_edit(it)) {
           kept.push_back(it);
           continue;
         }
@@ -5719,6 +6886,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
                        it.a.y + static_cast<nm>(std::llround(dy * t0))};
           piece.b = Pt{it.a.x + static_cast<nm>(std::llround(dx * t1)),
                        it.a.y + static_cast<nm>(std::llround(dy * t1))};
+          piece.replaces = it.uid ? it.uid : it.replaces;
           piece.uid = 0;
           if (accept_trim(i, it, piece)) {
             kept.push_back(piece);
@@ -5860,6 +7028,18 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         stats.plan_selected += sub_stats.plan_selected;
         stats.plan_ripped += sub_stats.plan_ripped;
         stats.plan_cegar += sub_stats.plan_cegar;
+        stats.topology_corridors += sub_stats.topology_corridors;
+        stats.topology_candidates += sub_stats.topology_candidates;
+        stats.topology_connections += sub_stats.topology_connections;
+        stats.topology_examined += sub_stats.topology_examined;
+        stats.topology_classes += sub_stats.topology_classes;
+        stats.topology_three_candidates += sub_stats.topology_three_candidates;
+        stats.topology_exact_solves += sub_stats.topology_exact_solves;
+        stats.topology_cross_pairs += sub_stats.topology_cross_pairs;
+        stats.topology_branch_alternates += sub_stats.topology_branch_alternates;
+        stats.topology_branch_unresolved += sub_stats.topology_branch_unresolved;
+        stats.topology_outlet_loss += sub_stats.topology_outlet_loss;
+        stats.topology_outlet_detour += sub_stats.topology_outlet_detour;
         stats.plan_conflicts += sub_stats.plan_conflicts;
         stats.plan_objective = sub_stats.plan_objective;
         stats.passes = std::max(stats.passes, sub_stats.passes);

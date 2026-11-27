@@ -416,16 +416,25 @@ using NetCodes = std::map<int, std::string>;
   }
 
   nm drill = 0;
+  nm drill_y = 0;
+  Pt drill_offset{};
   if (const Elem* d = find_list(kids, "drill")) {
     const std::vector<Elem> drill_kids = children(text, d->begin, d->end);
     if (drill_kids.size() < 2) fail(where + ": empty (drill ...)");
     if (drill_kids[1].text == "oval") {
       if (drill_kids.size() < 4) fail(where + ": (drill oval ...) needs two sizes");
-      drill = to_nm(drill_kids[2].text, where + " drill");  // the X size; Item holds one number
+      drill = to_nm(drill_kids[2].text, where + " drill");
+      drill_y = to_nm(drill_kids[3].text, where + " drill");
+      if (drill_y <= 0) fail(where + ": invalid oval drill height");
     } else {
       drill = to_nm(drill_kids[1].text, where + " drill");
     }
     if (drill < 0) fail(where + ": negative drill");
+    if (const Elem* offset = find_list(drill_kids, "offset")) {
+      const auto xy = children(text, offset->begin, offset->end);
+      if (xy.size() != 3) fail(where + ": malformed drill offset");
+      drill_offset = Pt{to_nm(xy[1].text, where), to_nm(xy[2].text, where)};
+    }
   }
 
   const Elem* layers = find_list(kids, "layers");
@@ -437,6 +446,7 @@ using NetCodes = std::map<int, std::string>;
   }
   const std::uint8_t all =
       static_cast<std::uint8_t>((1u << std::clamp(copper_layers, 2, kMaxLayers)) - 1u);
+  if (npth) mask = all;  // a mechanical drill crosses the full stack
   if (mask == 0) {
     // An NPTH with no copper layer is still a hole: make it a net-less
     // all-layer obstacle so a track or via cannot be placed through it.
@@ -477,6 +487,9 @@ using NetCodes = std::map<int, std::string>;
   item.ca = std::cos(radians);
   item.sa = std::sin(radians);
   item.drill = drill;
+  item.drill_y = drill_y;
+  item.drill_offset = place(Frame{0, 0, item.ca, -item.sa}, drill_offset.x, drill_offset.y);
+  item.npth = npth;
   item.smd = drill == 0;
   item.legacy = true;
   item.uid = 0;  // pads are never rewritten, so they need no span id
@@ -490,6 +503,14 @@ using NetCodes = std::map<int, std::string>;
 struct Edge;
 void collect_outline(std::string_view text, const Elem& node, const std::string& path,
                      std::vector<Edge>& edges, const Frame* frame = nullptr);
+
+std::string object_uuid(std::string_view text, const std::vector<Elem>& kids) {
+  const Elem* field = find_list(kids, "uuid");
+  if (!field) field = find_list(kids, "tstamp");
+  if (!field) return {};
+  const auto value = children(text, field->begin, field->end);
+  return value.size() == 2 ? value[1].text : std::string{};
+}
 
 void parse_footprint(std::string_view text, const Elem& node, Board& board,
                      const NetCodes& codes, const std::string& path,
@@ -527,8 +548,11 @@ void parse_footprint(std::string_view text, const Elem& node, Board& board,
     if (!kid.is_list) continue;
     if (kid.text == "pad") {
       if (std::optional<Item> pad =
-              parse_pad(text, kid, frame, reference, board.net_names, codes, board.layers))
+              parse_pad(text, kid, frame, reference, board.net_names, codes, board.layers)) {
+        const auto fields = children(text, kid.begin, kid.end);
+        board.pad_ids.push_back({reference + "." + fields[1].text, object_uuid(text, fields)});
         board.items.push_back(*pad);
+      }
       continue;
     }
     // Footprint-local Edge.Cuts (a connector slot, for example) is a real
@@ -565,11 +589,12 @@ void parse_footprint(std::string_view text, const Elem& node, Board& board,
   return mask;
 }
 
-[[nodiscard]] Item parse_track(std::string_view text, const Elem& node, std::uint32_t uid,
+[[nodiscard]] Item parse_track(std::string_view text, const Elem& node, TrackSpan& span,
                                std::vector<std::string>& nets, const NetCodes& codes,
                                int copper_layers) {
   const std::vector<Elem> kids = children(text, node.begin, node.end);
-  const std::string where = node.text + " #" + std::to_string(uid);
+  const std::string where = node.text + " #" + std::to_string(span.uid);
+  span.uuid = object_uuid(text, kids);
 
   std::uint32_t net = 0;
   if (const Elem* n = find_list(kids, "net")) {
@@ -579,7 +604,15 @@ void parse_footprint(std::string_view text, const Elem& node, Board& board,
   Item item;
   item.net = net;
   item.legacy = true;
-  item.uid = uid;
+  item.uid = span.uid;
+  for (const auto& child : kids) {
+    if (child.text != "locked") continue;
+    if (!child.is_list) item.locked = true;
+    else {
+      const auto value = children(text, child.begin, child.end);
+      item.locked = value.size() == 1 || value[1].text != "no";
+    }
+  }
 
   if (node.text == "segment") {
     const Elem* start = find_list(kids, "start");
@@ -1120,6 +1153,10 @@ void finish_outline(Board& board, const std::vector<Edge>& edges, const std::str
 
 }  // namespace
 
+std::string new_copper_uuid(const Item& item, std::size_t ordinal) {
+  return make_uuid(item, ordinal);
+}
+
 // ---------------------------------------------------------------------- load
 
 ParsedBoard load(const std::filesystem::path& path) {
@@ -1196,9 +1233,9 @@ ParsedBoard load(const std::filesystem::path& path) {
       span.uid = static_cast<std::uint32_t>(parsed.spans.size() + 1);
       span.begin = kid.begin;
       span.end = kid.end;
-      parsed.spans.push_back(span);
-      tracks.push_back(parse_track(text, kid, span.uid, parsed.board.net_names, net_codes,
+      tracks.push_back(parse_track(text, kid, span, parsed.board.net_names, net_codes,
                                    parsed.board.layers));
+      parsed.spans.push_back(std::move(span));
     } else if (node == "footprint" || node == "module") {
       // `module` is the KiCad 5 spelling of `footprint`; the pad syntax inside is
       // the same (including `(net 5 GND)` without quotes).

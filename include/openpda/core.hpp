@@ -62,13 +62,18 @@ struct Item {
   nm clearance = 0;
   bool smd = false;
   bool legacy = false;                ///< existed before the router ran
+  bool locked = false;                 ///< KiCad lock or explicit object protection
+  bool npth = false;                   ///< non-plated mechanical drill
   std::uint32_t uid = 0;              ///< 0 = created by the router; else source index + 1
+  std::uint32_t replaces = 0;         ///< source uid for a cut or relayered piece
+  nm drill_y = 0;                      ///< second local dimension of an oval drill
+  Pt drill_offset{};                  ///< drill centre offset in board coordinates
 
   [[nodiscard]] bool on_layer(int layer) const {
     if (layer < 0 || layer >= kMaxLayers) return false;
     return (layer_mask & (1u << layer)) != 0;
   }
-  [[nodiscard]] bool fixed() const { return kind == Kind::Pad; }
+  [[nodiscard]] bool fixed() const { return kind == Kind::Pad || locked; }
 };
 
 struct Rules {
@@ -87,6 +92,7 @@ struct Rules {
   /// conflict queries must look this far or they miss a wide-clearance
   /// neighbour.  0 means "no item asks for more than `clearance`".
   nm clearance_reach = 0;
+  nm copper_to_hole = 0;        ///< explicit copper-to-NPTH clearance; 0 disables the rule
 };
 
 /// One resistor between a cell and its neighbour, in "tenths of a cell".
@@ -97,7 +103,12 @@ inline constexpr std::uint32_t kCostVia = 150;
 /// A parsed board. `raw` is the original file text, kept so the writer can do a
 /// surgical edit instead of re-serialising 38k lines of KiCad.
 struct Board {
+  struct PadIdentity {
+    std::string endpoint;  ///< footprint reference + '.' + pad number
+    std::string uuid;
+  };
   std::vector<Item> items;
+  std::vector<PadIdentity> pad_ids;  ///< parsed pads form the prefix of items
   std::vector<std::string> net_names;  ///< index 0 is "" (no net)
   /// Number of copper layers the file declares (F.Cu ... B.Cu).
   int layers = 2;

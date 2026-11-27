@@ -18,6 +18,7 @@ struct TrackSpan {
   std::uint32_t uid = 0;  ///< 1-based index into ParsedBoard::spans
   std::size_t begin = 0;  ///< offset of '('
   std::size_t end = 0;    ///< offset one past the matching ')'
+  std::string uuid;       ///< KiCad uuid or legacy tstamp, if present
 };
 
 struct ParsedBoard {
@@ -44,5 +45,8 @@ struct ParsedBoard {
 /// just before the closing paren.  Legacy items that survive are left untouched.
 [[nodiscard]] std::string rewrite(const ParsedBoard& parsed,
                                   std::span<const Item> final_items);
+
+/// Deterministic ID used when rendering a new item in a modern KiCad file.
+[[nodiscard]] std::string new_copper_uuid(const Item& item, std::size_t ordinal);
 
 }  // namespace openpda::kicad

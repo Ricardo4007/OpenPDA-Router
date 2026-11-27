@@ -348,6 +348,34 @@ bool outline_clear(const Item& item, std::span<const std::vector<Pt>> loops, nm 
   return true;
 }
 
+Item drill_shape(const Item& item) {
+  Item hole;
+  hole.kind = Kind::Pad;
+  hole.a = hole.b = Pt{item.a.x + item.drill_offset.x, item.a.y + item.drill_offset.y};
+  hole.hx = item.drill / 2;
+  hole.hy = (item.drill_y > 0 ? item.drill_y : item.drill) / 2;
+  hole.radius = std::min(hole.hx, hole.hy);
+  hole.ca = item.ca;
+  hole.sa = item.sa;
+  hole.layer_mask = item.layer_mask;
+  return hole;
+}
+
+bool copper_hole_clear(const Item& copper, const Item& hole, nm need) {
+  return need <= 0 || !hole.npth || copper.npth || !shares_layer(copper, hole) ||
+         clear_enough(copper, drill_shape(hole), need);
+}
+
+bool drills_clear(const Item& a, const Item& b, nm need) {
+  if (a.drill <= 0 || b.drill <= 0) return true;
+  if (a.drill_y || b.drill_y || a.drill_offset != Pt{} || b.drill_offset != Pt{})
+    return clear_enough(drill_shape(a), drill_shape(b), need);
+  const __int128 distance = (static_cast<__int128>(a.drill) + b.drill) / 2 + need;
+  const __int128 dx = static_cast<__int128>(a.a.x) - b.a.x;
+  const __int128 dy = static_cast<__int128>(a.a.y) - b.a.y;
+  return dx * dx + dy * dy >= distance * distance;
+}
+
 bool touches(const Item& a, const Item& b) {  if (!shares_layer(a, b)) return false;
   if (a.kind == Kind::Pad && b.kind == Kind::Pad) return false;
 
@@ -375,6 +403,13 @@ Rect bbox(const Item& item) {
   box.y0 = std::min(item.a.y, p2.y) - ext;
   box.x1 = std::max(item.a.x, p2.x) + ext;
   box.y1 = std::max(item.a.y, p2.y) + ext;
+  if (item.npth && (item.drill_y || item.drill_offset != Pt{} || item.drill / 2 > ext)) {
+    const Rect drill = bbox(drill_shape(item));
+    box.x0 = std::min(box.x0, drill.x0);
+    box.y0 = std::min(box.y0, drill.y0);
+    box.x1 = std::max(box.x1, drill.x1);
+    box.y1 = std::max(box.y1, drill.y1);
+  }
   return box;
 }
 
@@ -432,7 +467,7 @@ void violations(std::span<const Item> items, nm limit,
       const Item& it_i = items[i];
       const Item& it_j = items[j];
       if (it_i.net == it_j.net) continue;
-      if (it_i.fixed() && it_j.fixed()) continue;  // pads are KiCad DRC's job
+      if (it_i.kind == Kind::Pad && it_j.kind == Kind::Pad) continue;
       if (!shares_layer(it_i, it_j)) continue;
       // Pair requirement: the larger of the two explicit values, with an
       // unset item falling back to the board default.

@@ -192,6 +192,8 @@ python bench/check_cli_docs.py
 > **可选：PGO（Profile-Guided Optimization）反馈优化构建**
 > 若需压榨极致性能（实测在 LTO 基础上可再缩短约 7%–10% 布线耗时），可按 [`tests/stm32/README.md`](tests/stm32/README.md) 与 [`bench/README.md`](bench/README.md) 放置本地基准板后运行不带 `-SkipPgo` 的 `build_llvm.ps1` 自动完成插桩训练与编译，或通过 `-Profile <path>.profdata` 指定已冻结的 Profile 文件。
 
+> `-TrainMixed` 将 N32 功能工作负载和 STM32/Hades 双板训练合并到同一个 PGO profile，另需本地 N32 Rev F 工程。交付版对应的冻结 profile、哈希和复现命令见 [ARTIFACTS.md](ARTIFACTS.md)。
+
 ### 3. 对 KiCad PCB 执行自动布线
 
 标准工作流分为**信号相（`signals`）**与**地网相（`gnd`）**两步：
@@ -387,12 +389,16 @@ OpenPDA-Router/
   - *局部窗口拆线重排（`--window-repair` [15]）、网级大邻域毁坏重建（`--lns`）与无全局拓扑切换的候选路径 0-1 规划打包（`--pack` / 1 mm 粗网格 CEGAR `--plan` [16]）*：实测在四层高密度板平台期仅多闭合 0–1 条连接（未达 +5 条的止损门槛），证实局部拆铜后被拆网络因仍挤在同一瓶颈走廊而无法无损重建。
 - **Stage 4 — 四轮代码审计与 19 项 Exact 字节级性能优化战役（已完成）**
   完成覆盖 KiCad I/O、栅格/代价场、布线核心与 CLI 的四轮独立审计（修复 net-0 安装孔穿透、自身焊盘过孔豁免越界、圆弧凹板框、GPU 上传缓存栈地址复用碰撞等 23 项缺陷），并将构建工具链统一收敛至 Clang `clang-cl` LTO + PGO。在严格要求**两块基准板四相位输出 `.kicad_pcb` SHA-256 逐字节不变**的红线下，逐项完成成对 A/B 验证：录用 19 项 Exact 优化（紧凑 32 位栅格单元、密封窗口证书提前终止、源点位图、废弃预计算跳过、单次距离填充、基数堆池化、追加式空间索引等），果断回退 8 项实测无收益或退化的候选（如窗口局部紧凑存储因 2×`imul` 地址映射反慢 2.8%–5.8%、线程持久池仅省 0.28% 等），累计将双板四相位耗时再削减 **18%–42%**。
-- **Stage 5 — 残余不可达拓扑分类与粗层同伦规划（演进方向）**
-  理论调研（[`RESEARCH_ALGORITHMS.md`](RESEARCH_ALGORITHMS.md)）指出，一般网格与过孔最小化布线均为 NP-Complete [1–4]，而协商拥塞（PathFinder [5]）本质是拉格朗日对偶上升 [6]，具有高度顺序敏感性与收敛病理 [7]，且平面多商品流 LP 松弛存在 $\Omega(\sqrt{n})$ 整性间隙 [8]；唯一的结构性突破口在于**一旦固定每条走线的同伦/拓扑类，平面可布性即可通过割条件（Cut Condition）与偶性（Evenness）在多项式时间内判定并求解** [9–12]。下一步将先基于固定铜皮洪泛与割条件 [9] 把残余未连接自动分类为 `WALLED`（焊盘几何封死）、`CUT_OVERFULL`（通道容量超限）与 `CONGESTION`（协商顺序拥塞），再探索跨走廊的粗层同伦拓扑、层分配与小残差 CP-SAT 联合求解 [12, 15, 16]。
+- **Stage 5 — 局部重布保护、代价场探查与成组修复**
+  选网清理保留授权范围外的铜，提交前按实际钻孔几何检查非金属化孔净距。只读场图可定位受困出口，成组修复可按端点路径和长度上限验收。N32 上也验证了 SWCLK 的粗细网格拼接、D1 授权联合重布、交叉换层、重填地铜回流走廊和等成本回溯。[Stage 5 开发规划](PLAN_STAGE5.md)
+- **Stage 5 — 残余断线分类、割容量与全局拓扑规划**
+  `--topology-probe` 对比当前与获准拆线后的固定障碍栅格，输出可达性和瓶颈割面。`--plan-topology` 从实际可用的跨格边和过孔点生成粗走廊，经细布与精确组合选择后原子提交。N32 Rev F 对照覆盖同网多簇和多网冲突，Rev D 保留了 D1 单阶段拒绝提交的对照。[接口与模型范围](CLI.md#read-only-residual-topology-diagnosis) · [N32 结果](PLAN_STAGE5.md#原路线的图论实验)
+  收尾版增加物理支路联合定价与 `--plan-connected`，把格内互通区域分开建图。N32 回归覆盖自动细化、模板引出段复用、D1 两阶段修复及遗传候选搜索。[开发备忘收尾](PLAN_STAGE5.md#开发备忘收尾)
+  最新验收覆盖替代走廊定价、最后出口排序、重复阻点回传 OpenPDA、关键路径遗传门和 N32 单对象重填回流对照。[本轮收尾范围](PLAN_STAGE5.md#本轮收尾范围)
 
 ### 当前已知局限（详见 [`BUG_AUDIT.md`](BUG_AUDIT.md)）
 
-- **高密度板残余拥塞受限于协商拥塞的对偶间隙**：在通道接近饱和的多层高密度板上，多轮拆线重布后仍可能残留少量因全局拓扑交叉或焊盘几何封死导致的未连接网络 [6–8]。实测表明单纯继续微调 `rip_pen`、历史代价衰减或局部拆线重排已进入平台期，需结合上游局部重布局/引脚互换（Pin Swap）或 Stage 5 的粗层同伦拓扑规划解决。
+- **高密度板的残余未连接**：固定焊盘、孔位和已布铜会限制可用出口。已有实验中，增加调度变体和局部拆线带来的收益有限。Stage 5 的场图会报告指定受困端点附近的阻挡铜和相关支路，供调用端选择局部修复范围。[残差实测](PLAN_GLOBAL.md#93-残差证据这是本轮最重要的产出)
 - **KiCad 5 早期格式板文件的铺铜与写出语法**：若输入的 KiCad 5 `.kicad_pcb` 文件中铺铜区未保存已计算的 `filled_polygon`，布线器会发出告警并忽略该未填充铺铜（建议在布线前先用 `kicad-cli` 或 KiCad GUI 执行一次铺铜重填）。此外，重写器对**新增**的走线与过孔统一输出 KiCad 10 S-expression 语法（未触动的原板内容保留原语法），建议使用 KiCad 10 打开输出板。
 - **GPU 后端对特定高级约束自动回退 CPU**：当启用 `--net-layers`、`--permissive-via`、`--region` / `--direction` 或自身焊盘过孔豁免时，为保证语义完全一致，相关网络的代价场会自动交由 CPU 计算。
 - **AVX-512 指令集选项尚未经过全面基准验证**：`-Cpu avx512` 仅启用编译器自动矢量化，尚未在各类 AVX-512 处理器上完成性能与回归基准核验，日常使用建议保持默认的 `avx2` 或兼容性最广的 `baseline`。
@@ -446,7 +452,7 @@ OpenPDA-Router/
   - [PCB 布线算法理论与主流工具调研 (`RESEARCH_ALGORITHMS.md`)](RESEARCH_ALGORITHMS.md)
   - [离线 CUDA Cubin 内嵌与 NVRTC 动态加载机制 (`CUDA_OFFLINE.md`)](CUDA_OFFLINE.md)
   - [KiCad 原理图绘制与验收规范 Skill (`skills/kicad-sch/SKILL.md`)](skills/kicad-sch/SKILL.md) · [KiCad PCB 布局布线绘制与验收规范 Skill (`skills/kicad-pcb/SKILL.md`)](skills/kicad-pcb/SKILL.md)
-  - [设计目标 (`GOAL.md`)](GOAL.md) · [总体实施规划 (`PLAN_GLOBAL.md`)](PLAN_GLOBAL.md)
+  - [设计目标 (`GOAL.md`)](GOAL.md) · [Stage 5 开发规划 (`PLAN_STAGE5.md`)](PLAN_STAGE5.md) · [早期全局规划实验 (`PLAN_GLOBAL.md`)](PLAN_GLOBAL.md)
 - **测试、基准与工程记录**
   - [原生测试套件说明 (`tests/README.md`)](tests/README.md) · [STM32 基准板制备说明 (`tests/stm32/README.md`)](tests/stm32/README.md) · [解析测试 Fixture 说明 (`tests/fixtures/README.md`)](tests/fixtures/README.md)
   - [基准测试套件与评测规范 (`bench/README.md`)](bench/README.md)

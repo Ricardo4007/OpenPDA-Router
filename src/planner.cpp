@@ -1,15 +1,20 @@
 #include "openpda/planner.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <queue>
+
+#include "openpda/region.hpp"
 
 namespace openpda {
 namespace {
 
 using PqItem = std::pair<std::uint32_t, int>;
 constexpr std::uint32_t kCoarseInf = 0xFFFFFFFFu;
+constexpr std::array<int, 8> move_x{1, 1, 0, -1, -1, -1, 0, 1};
+constexpr std::array<int, 8> move_y{0, 1, 1, 1, 0, -1, -1, -1};
 
 [[nodiscard]] std::uint32_t step_cost(bool diagonal) {
   return diagonal ? kCostDiagonal : kCostStraight;
@@ -81,9 +86,222 @@ void coarse_of_cells(const CoarseGrid& cg, const Grid& grid,
   }
 }
 
+PortalGrid make_portals(const Grid& grid, const Rules& rules,
+                        std::span<const std::uint8_t> passable,
+                        std::span<const std::uint8_t> via_sites,
+                        const std::array<std::uint8_t, kMaxLayers>& directions, bool connected) {
+  PortalGrid out;
+  auto& cg = out.coarse;
+  cg.cell = std::max<nm>(NM_PER_MM, grid.cell);
+  cg.fine_cell = static_cast<int>(grid.cell);
+  cg.W = static_cast<int>((grid.W - 1) * grid.cell / cg.cell) + 1;
+  cg.H = static_cast<int>((grid.H - 1) * grid.cell / cg.cell) + 1;
+  cg.L = grid.L;
+  cg.free_cells.resize(cg.size());
+  cg.capacity.resize(cg.size());
+  cg.hist.resize(cg.size());
+  cg.usage.resize(cg.size());
+  out.moves.resize(cg.size());
+  out.vias.resize(cg.size());
+  const nm pitch = rules.track_width + 2 * rules.clearance;
+  const auto ratio = static_cast<double>(pitch) / grid.cell;
+  cg.cells_per_track = static_cast<std::uint32_t>(std::clamp(std::ceil(ratio * ratio), 1.0, 65535.0));
+  std::vector<int> cols(grid.W), rows(grid.H);
+  for (int x = 0; x < grid.W; ++x) cols[x] = static_cast<int>(x * grid.cell / cg.cell);
+  for (int y = 0; y < grid.H; ++y) rows[y] = static_cast<int>(y * grid.cell / cg.cell);
+  const auto tile_of = [&](int l, int x, int y) { return cg.idx(l, cols[x], rows[y]); };
+  if (connected) out.component_at.assign(grid.cells.size(), -1);
+  std::vector<int> queue;
+  for (int l = 0; connected && l < grid.L; ++l) {
+    const unsigned dirs = directions[l];
+    const unsigned reversible = dirs & ((dirs << 4) | (dirs >> 4));
+    for (int y = 0; y < grid.H; ++y) {
+      for (int x = 0; x < grid.W; ++x) {
+        const int start = grid.idx(l, x, y);
+        if (!passable[start] || out.component_at[start] >= 0) continue;
+        const int tile = tile_of(l, x, y);
+        const int id = static_cast<int>(out.tile_of.size());
+        out.tile_of.push_back(tile);
+        out.component_at[start] = id;
+        queue.assign(1, start % grid.N);
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+          const int xx = queue[head] % grid.W, yy = queue[head] / grid.W;
+          for (unsigned bits = reversible; bits; bits &= bits - 1) {
+            const auto d = std::countr_zero(bits);
+            const int nx = xx + move_x[d], ny = yy + move_y[d];
+            if (nx < 0 || ny < 0 || nx >= grid.W || ny >= grid.H ||
+                cols[nx] != cols[x] || rows[ny] != rows[y]) continue;
+            const int next = grid.idx(l, nx, ny);
+            if (!passable[next] || out.component_at[next] >= 0) continue;
+            out.component_at[next] = id;
+            queue.push_back(next % grid.N);
+          }
+        }
+      }
+    }
+  }
+  out.edges.resize(out.tile_of.size());
+  const auto add_edge = [&](int from, int to) {
+    if (to < 0 || to == from) return;
+    auto& edges = out.edges[from];
+    if (std::ranges::find(edges, to) == edges.end()) edges.push_back(to);
+  };
+  for (int y = 0; y < grid.H; ++y) {
+    for (int x = 0; x < grid.W; ++x) {
+      const int rem = y * grid.W + x;
+      const int cx = cols[x], cy = rows[y];
+      const bool boundary = (x > 0 && cols[x - 1] != cx) || (x + 1 < grid.W && cols[x + 1] != cx) ||
+                            (y > 0 && rows[y - 1] != cy) || (y + 1 < grid.H && rows[y + 1] != cy);
+      unsigned via_layers = 0;
+      for (int layer = 0; layer < grid.L; ++layer) {
+        if (!passable[layer * grid.N + rem]) continue;
+        const int tile = cg.idx(layer, cx, cy);
+        if (cg.free_cells[tile] != 65535) ++cg.free_cells[tile];
+        via_layers |= 1u << layer;
+        const unsigned dirs = directions[layer];
+        unsigned bits = boundary ? dirs : (connected ? dirs & ~((dirs << 4) | (dirs >> 4)) : 0);
+        for (; bits; bits &= bits - 1) {
+          const auto d = std::countr_zero(bits);
+          const int nx = x + move_x[d], ny = y + move_y[d];
+          if (nx < 0 || ny < 0 || nx >= grid.W || ny >= grid.H) continue;
+          const int next = grid.idx(layer, nx, ny);
+          if (!passable[next]) continue;
+          if (connected) add_edge(out.component_at[layer * grid.N + rem], out.component_at[next]);
+          const int tx = cols[nx], ty = rows[ny];
+          if (tx != cx || ty != cy)
+            out.moves[tile] |= static_cast<std::uint8_t>(1u << direction_of(tx - cx, ty - cy));
+        }
+      }
+      if (via_sites.empty() || !via_sites[rem] || std::popcount(via_layers) < 2) continue;
+      for (int layer = 0; layer < grid.L; ++layer) {
+        if (!(via_layers & (1u << layer))) continue;
+        unsigned other = via_layers & ~(1u << layer);
+        out.vias[cg.idx(layer, cx, cy)] |= static_cast<std::uint8_t>(other);
+        if (connected)
+          for (; other; other &= other - 1)
+            add_edge(out.component_at[layer * grid.N + rem],
+                     out.component_at[std::countr_zero(other) * grid.N + rem]);
+      }
+    }
+  }
+  for (int t = 0; t < cg.size(); ++t)
+    if (cg.free_cells[t])
+      cg.capacity[t] = static_cast<std::uint8_t>(
+          std::clamp<std::uint32_t>(cg.free_cells[t] / cg.cells_per_track, 1, 255));
+
+  std::vector<bool> seen(cg.size());
+  std::vector<int> component;
+  for (int start = 0; start < cg.size(); ++start) {
+    if (seen[start] || cg.free_cells[start]) continue;
+    bool exterior = false;
+    seen[start] = true;
+    component.assign(1, start);
+    for (std::size_t i = 0; i < component.size(); ++i) {
+      int l, x, y;
+      cg.decode(component[i], l, x, y);
+      exterior |= x == 0 || y == 0 || x == cg.W - 1 || y == cg.H - 1;
+      for (const auto [dx, dy] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+        const int xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= cg.W || yy >= cg.H) continue;
+        const int next = cg.idx(l, xx, yy);
+        if (seen[next] || cg.free_cells[next]) continue;
+        seen[next] = true;
+        component.push_back(next);
+      }
+    }
+    if (!exterior) out.obstacle_anchors.push_back(start);
+  }
+  return out;
+}
+
+bool portal_route(const PortalGrid& portals, std::span<const int> sources,
+                  std::span<const int> targets, std::uint32_t via_cost,
+                  const std::array<std::uint16_t, kMaxLayers>& layer_costs, CoarsePath& out) {
+  const auto& cg = portals.coarse;
+  const int plane = cg.W * cg.H;
+  std::vector<std::uint32_t> dist(portals.tile_of.size(), kCoarseInf);
+  std::vector<int> previous(dist.size(), -1);
+  std::vector<bool> target(dist.size());
+  std::priority_queue<PqItem, std::vector<PqItem>, std::greater<PqItem>> heap;
+  for (const int cell : sources) {
+    const int at = portals.component_at[cell];
+    if (at < 0 || dist[at] == 0) continue;
+    dist[at] = 0;
+    heap.emplace(0, at);
+  }
+  for (const int cell : targets) {
+    const int at = portals.component_at[cell];
+    if (at >= 0) target[at] = true;
+  }
+  while (!heap.empty()) {
+    const auto [cost, from] = heap.top();
+    heap.pop();
+    if (dist[from] != cost) continue;
+    if (target[from]) {
+      out = {};
+      out.cost = cost;
+      for (int at = from; at >= 0; at = previous[at]) {
+        out.components.push_back(at);
+        if (out.cells.empty() || out.cells.back() != portals.tile_of[at])
+          out.cells.push_back(portals.tile_of[at]);
+      }
+      std::ranges::reverse(out.cells);
+      std::ranges::reverse(out.components);
+      return true;
+    }
+    const int a = portals.tile_of[from];
+    const int layer = a / plane;
+    for (const int to : portals.edges[from]) {
+      const int b = portals.tile_of[to];
+      const bool diagonal = a % cg.W != b % cg.W && (a % plane) / cg.W != (b % plane) / cg.W;
+      const unsigned step = layer != b / plane ? via_cost : step_cost(diagonal) * layer_costs[layer];
+      const auto use = static_cast<int>(cg.usage[b]) - cg.capacity[b] + 1;
+      const std::uint64_t next = std::uint64_t{cost} + step + cg.hist[b] + std::max(0, use) * 50;
+      if (next >= dist[to]) continue;
+      dist[to] = static_cast<std::uint32_t>(next);
+      previous[to] = from;
+      heap.emplace(dist[to], to);
+    }
+  }
+  return false;
+}
+
+std::vector<int> topology_signature(const PortalGrid& portals, std::span<const int> path) {
+  const auto& cg = portals.coarse;
+  std::vector<int> signature;
+  std::vector<int> crossings;
+  for (std::size_t i = 1; i < path.size(); ++i) {
+    int l, x, y, nl, nx, ny;
+    cg.decode(path[i - 1], l, x, y);
+    cg.decode(path[i], nl, nx, ny);
+    if (l != nl) {
+      signature.push_back(cg.size() + path[i - 1] * cg.L + nl + 1);
+      continue;
+    }
+    if (y == ny) continue;
+    crossings.clear();
+    for (const int anchor : portals.obstacle_anchors) {
+      int al, ax, ay;
+      cg.decode(anchor, al, ax, ay);
+      // The ray lies half a tile below its anchor. Double coordinates keep
+      // diagonal crossings exact, including crossings with tied ray heights.
+      if (al == l && ay == std::min(y, ny) && x + nx < 2 * ax)
+        crossings.push_back(anchor + 1);
+    }
+    if (ny < y) std::ranges::reverse(crossings);
+    for (const int id : crossings) {
+      const int signed_id = ny > y ? id : -id;
+      if (!signature.empty() && signature.back() == -signed_id) signature.pop_back();
+      else signature.push_back(signed_id);
+    }
+  }
+  return signature;
+}
+
 bool coarse_route(const CoarseGrid& cg, std::span<const int> sources,
                   std::span<const int> targets, std::uint8_t allowed_layers,
-                  std::uint32_t via_cost, CoarsePath& out) {
+                  std::uint32_t via_cost, CoarsePath& out, const PortalGrid* portals,
+                  const std::array<std::uint16_t, kMaxLayers>* layer_costs) {
   const int n = cg.size();
   if (n <= 0) return false;
   std::vector<std::uint32_t> dist(static_cast<std::size_t>(n), kCoarseInf);
@@ -147,10 +365,12 @@ bool coarse_route(const CoarseGrid& cg, std::span<const int> sources,
         if (!dx && !dy) continue;
         const int nx = x + dx;
         if (nx < 0 || nx >= cg.W) continue;
+        if (portals && !direction_allowed(portals->moves[u], dx, dy)) continue;
         const int v = layer_base + ny * cg.W + nx;
-        const std::uint32_t nd = d + step_cost(dx != 0 && dy != 0) + enter_cost(v);
+        const std::uint64_t nd = static_cast<std::uint64_t>(d) + enter_cost(v) +
+            step_cost(dx != 0 && dy != 0) * (layer_costs ? (*layer_costs)[layer] : 1u);
         if (nd < dist[static_cast<std::size_t>(v)]) {
-          dist[static_cast<std::size_t>(v)] = nd;
+          dist[static_cast<std::size_t>(v)] = static_cast<std::uint32_t>(nd);
           prev[static_cast<std::size_t>(v)] = u;
           pq.emplace(nd, v);
         }
@@ -160,10 +380,11 @@ bool coarse_route(const CoarseGrid& cg, std::span<const int> sources,
     for (int ol = 0; ol < cg.L; ++ol) {
       if (ol == layer) continue;
       if (((allowed_layers >> ol) & 1u) == 0) continue;
+      if (portals && !(portals->vias[u] & (1u << ol))) continue;
       const int v = ol * cg.W * cg.H + y * cg.W + x;
-      const std::uint32_t nd = d + via_cost + enter_cost(v);
+      const std::uint64_t nd = static_cast<std::uint64_t>(d) + via_cost + enter_cost(v);
       if (nd < dist[static_cast<std::size_t>(v)]) {
-        dist[static_cast<std::size_t>(v)] = nd;
+        dist[static_cast<std::size_t>(v)] = static_cast<std::uint32_t>(nd);
         prev[static_cast<std::size_t>(v)] = u;
         pq.emplace(nd, v);
       }
@@ -183,6 +404,7 @@ bool coarse_route(const CoarseGrid& cg, std::span<const int> sources,
   if (best < 0 || best_d == kCoarseInf) return false;
 
   out.cells.clear();
+  out.components.clear();
   for (int v = best; v >= 0; v = prev[static_cast<std::size_t>(v)]) {
     out.cells.push_back(v);
     if (is_source[static_cast<std::size_t>(v)]) break;
@@ -233,6 +455,35 @@ void corridor_mask(const CoarseGrid& cg, const Grid& grid, const CoarsePath& pat
     int layer = 0, x = 0, y = 0;
     cg.decode(c, layer, x, y);
     mark_cell(layer, x, y);
+  }
+}
+
+void portal_mask(const PortalGrid& portals, const Grid& grid, const CoarsePath& path,
+                 std::vector<std::uint8_t>& mask, std::vector<std::uint8_t>& via_mask) {
+  const auto& cg = portals.coarse;
+  mask.assign(grid.cells.size(), 0);
+  via_mask.assign(grid.N, 0);
+  std::vector<bool> components(portals.tile_of.size());
+  for (const int at : path.components) components[at] = true;
+  const auto bounds = [&](int tile, int fine_limit) {
+    return std::pair{static_cast<int>((tile * cg.cell + grid.cell - 1) / grid.cell),
+                     std::min(fine_limit, static_cast<int>(((tile + 1) * cg.cell + grid.cell - 1) / grid.cell))};
+  };
+  for (std::size_t i = 0; i < path.cells.size(); ++i) {
+    int l, x, y;
+    cg.decode(path.cells[i], l, x, y);
+    const auto [x0, x1] = bounds(x, grid.W);
+    const auto [y0, y1] = bounds(y, grid.H);
+    const bool via = i && path.cells[i - 1] / (cg.W * cg.H) != l;
+    for (int yy = y0; yy < y1; ++yy) {
+      const int start = grid.idx(l, x0, yy);
+      if (path.components.empty()) std::fill_n(mask.begin() + start, x1 - x0, std::uint8_t{1});
+      else for (int i = start; i < start + x1 - x0; ++i) {
+        const int component = portals.component_at[i];
+        mask[i] = component >= 0 && components[component];
+      }
+      if (via) std::fill_n(via_mask.begin() + grid.idx(0, x0, yy), x1 - x0, std::uint8_t{1});
+    }
   }
 }
 

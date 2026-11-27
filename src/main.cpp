@@ -2,6 +2,8 @@
 // tools/finish_routing.py so that design_agent/pcb_pipeline.py can swap the
 // executable without changing its arguments.
 #include <cmath>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <thread>
 #include <string>
 #include <vector>
@@ -17,6 +20,12 @@
 #include "openpda/geom.hpp"
 #include "openpda/kicad.hpp"
 #include "openpda/router.hpp"
+#include "openpda/stage5.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 namespace openpda::kicad {
 std::size_t zone_report(const std::string& raw);
@@ -63,12 +72,22 @@ struct Args {
   bool gnd_no_rip = false;
   bool via_anywhere = false;
   bool no_stitch = false;
+  bool stitch_source_proof = false;
   bool no_prune = false;
   bool self_check = false;
   bool field_extracted = false;  // experimental; measured worse, see GOAL.md A1
   double via_diameter_mm = 0.6;
   double via_drill_mm = 0.3;
   double hole_to_hole_mm = 0.25;
+  std::string copper_to_hole;
+  std::vector<std::string> protect_copper, edit_copper, rip_nets, layer_costs;
+  std::string field_window, field_max_cost, field_max_cells;
+  std::string topology_probe, topology_max_cells;
+  FieldOutput field;
+  std::string repair_group, group_report, mixed_window;
+  bool group_comparison = false, fewest_turns = false, auto_refine = false;
+  bool prune_only = false;
+  bool no_via = false;
   double hist_decay = 1.0;
   bool reorder_nets = false;
   int partition = 0;
@@ -112,6 +131,10 @@ struct Args {
   double plan_lambda = 0.6;
   bool plan_legal_only = false;
   bool plan_no_corridor = false;
+  bool plan_corridor_only = false;
+  bool plan_topology = false;
+  bool plan_connected = false;
+  bool protect_last_outlet = false;
   bool plan_strict_via = false;
   std::string plan_probe;
   std::string dru_out;
@@ -122,17 +145,24 @@ struct Args {
       "openpda-route --board IN.kicad_pcb --output OUT.kicad_pcb --phase signals|gnd\n"
       "             [--report FILE.json] [--time-budget S] [--passes N]\n"
       "             [--stagnant N] [--threads N] [--nets A,B] [--no-rip]\n"
+      "             [--stitch-source-proof]\n"
       "             [--quiet] [--verbose]   (full reference: CLI.md)\n"
       "  grid:      --grid MM --clearance MM\n"
       "  rules:     --track-width MM --via-diameter MM --via-drill MM\n"
       "             --hole-to-hole MM --edge-clearance MM\n"
+      "             --copper-to-hole MM --protect-copper UUIDS --edit-copper UUIDS\n"
+      "  probe:     --field-probe PREFIX --nets NET --field-target REF.PAD [--field-source REF.PAD]\n"
+      "             [--field-window X0,Y0,X1,Y1] [--field-raw] [--field-vias]\n"
+      "             --topology-probe JSON [--topology-max-cells N]\n"
+      "  group:     --repair-group PLAN --group-report JSON [--output CANDIDATE.kicad_pcb]\n"
+      "  refine:    --mixed-window X0,Y0,X1,Y1 or --auto-refine --nets NET [--fewest-turns]\n"
       "  per net:   --net-clearance \"NAME=MM;NAME=MM\"   (\"*\" = every net)\n"
       "             --neckdown \"NAME=W/C/LEN;...\"        near that net's pads\n"
       "             --net-layers \"NAME=F.Cu,In1.Cu;...\"\n"
       "  fanout:    --fanout [--fanout-via] [--fanout-width MM] [--fanout-length MM]\n"
       "  effort:    --rip-pen N --via-cost N --repair-depth N --repair-budget N\n"
       "             --hist-decay F --reorder-nets --partition N --best-of N\n"
-      "  replan:    --lns N --pack N --plan   (experimental, score-gated)\n"
+      "  replan:    --lns N --pack N --plan --plan-topology (experimental, score-gated)\n"
       "  gpu:       --gpu [--gpu-min-area CELLS] [--no-gpu]\n"
       "  drc:       --dru-out FILE.kicad_dru\n");
   std::exit(2);
@@ -197,10 +227,30 @@ std::vector<std::string> split_commas(const std::string& v) {
   return out;
 }
 
+bool aliases(const std::string& a, const std::string& b) {
+  std::error_code ec;
+  return std::filesystem::equivalent(a, b, ec) ||
+         std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
+}
+
+void write_board(const std::string& path, const kicad::ParsedBoard& parsed) {
+  const std::string text = kicad::rewrite(parsed, parsed.board.items);
+  const std::string temp = path + ".tmp";
+  std::ofstream out(temp, std::ios::binary);
+  if (!out) throw std::runtime_error("cannot write " + temp);
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  out.close();
+  if (!out) throw std::runtime_error("short write to " + temp);
+  if (!MoveFileExW(std::filesystem::path(temp).c_str(), std::filesystem::path(path).c_str(),
+                   MOVEFILE_REPLACE_EXISTING))
+    throw std::runtime_error("cannot replace board " + path + ": " + std::to_string(GetLastError()));
+}
+
 void write_json(const std::string& path, const RouteStats& s, const Args& a,
                 int deleted, int added_tracks, int added_vias, int violations,
                 int edge_violations, int hole_violations, int inherited,
-                const std::string& backend) {
+                const std::string& backend, std::span<const std::string> npth_details,
+                const std::string& edits) {
   // Write a sibling file and rename it, so a failure cannot leave a truncated
   // report next to a finished board.
   const std::string temp = path + ".tmp";
@@ -265,6 +315,19 @@ void write_json(const std::string& path, const RouteStats& s, const Args& a,
     << ", \"conflicts\": " << s.plan_conflicts << ", \"cegar\": " << s.plan_cegar
     << ", \"objective\": " << s.plan_objective << ", \"seconds\": " << s.plan_seconds
     << "},\n";
+  if (a.plan_topology)
+    f << "  \"topology\": {\"examined_pairs\": " << s.topology_examined
+      << ", \"coarse_corridors\": " << s.topology_corridors
+      << ", \"refined_candidates\": " << s.topology_candidates
+      << ", \"pairs_with_realised_corridors\": " << s.topology_connections
+      << ", \"realised_classes\": " << s.topology_classes
+      << ", \"pairs_with_three_candidates\": " << s.topology_three_candidates
+      << ", \"proven_optimal_solves\": " << s.topology_exact_solves
+      << ", \"cross_net_candidate_pairs\": " << s.topology_cross_pairs
+      << ", \"branch_alternates\": " << s.topology_branch_alternates
+      << ", \"branch_alternates_unresolved\": " << s.topology_branch_unresolved
+      << ", \"accepted_outlet_loss\": " << s.topology_outlet_loss
+      << ", \"accepted_outlet_detour_cost\": " << s.topology_outlet_detour << "},\n";
   // Top-level wall-clock stages.  Each field is the total time spent in that
   // stage across the whole call tree: a nested `--cycles` sub-run's stages are
   // summed into these same fields.  `cycles` is the wall of the direct nested
@@ -311,9 +374,18 @@ void write_json(const std::string& path, const RouteStats& s, const Args& a,
   f << "],\n";
   f << "  \"changes\": {\"deleted\": " << deleted << ", \"tracks_added\": " << added_tracks
     << ", \"vias_added\": " << added_vias << "},\n";
+  if (!edits.empty()) f << "  \"copper_edits\": " << edits << ",\n";
   f << "  \"violations\": " << violations << ",\n";
   f << "  \"edge_violations\": " << edge_violations << ",\n";
   f << "  \"hole_violations\": " << hole_violations << ",\n";
+  if (!a.copper_to_hole.empty()) {
+    f << "  \"copper_to_hole_mm\": " << std::stod(a.copper_to_hole)
+      << ",\n  \"copper_to_hole_violations\": " << npth_details.size()
+      << ",\n  \"copper_to_hole_details\": [";
+    for (std::size_t i = 0; i < npth_details.size(); ++i)
+      f << (i ? "," : "") << npth_details[i];
+    f << "],\n";
+  }
   f << "  \"inherited_below_target\": " << inherited << ",\n";
   f << "  \"note\": \"router-internal connectivity; KiCad DRC is the authoritative check\"\n";
   f << "}\n";
@@ -387,6 +459,25 @@ int main(int argc, char** argv) {
     else if (k == "--direction") a.direction.push_back(need(argc, argv, i));
     else if (k == "--net-direction") a.net_direction.push_back(need(argc, argv, i));
     else if (k == "--no-rip") a.no_rip = true;
+    else if (k == "--no-via") a.no_via = true;
+    else if (k == "--rip-nets") a.rip_nets = split_commas(need(argc, argv, i));
+    else if (k == "--protect-copper") a.protect_copper = split_commas(need(argc, argv, i));
+    else if (k == "--edit-copper") a.edit_copper = split_commas(need(argc, argv, i));
+    else if (k == "--layer-cost") a.layer_costs.push_back(need(argc, argv, i));
+    else if (k == "--field-probe") a.field.prefix = need(argc, argv, i);
+    else if (k == "--field-target") a.field.target = need(argc, argv, i);
+    else if (k == "--field-source") a.field.source = need(argc, argv, i);
+    else if (k == "--field-window") a.field_window = need(argc, argv, i);
+    else if (k == "--field-max-cost") a.field_max_cost = need(argc, argv, i);
+    else if (k == "--field-max-cells") a.field_max_cells = need(argc, argv, i);
+    else if (k == "--field-raw") a.field.raw = true;
+    else if (k == "--field-vias") a.field.vias = true;
+    else if (k == "--fewest-turns") a.fewest_turns = true;
+    else if (k == "--mixed-window") a.mixed_window = need(argc, argv, i);
+    else if (k == "--auto-refine") a.auto_refine = true;
+    else if (k == "--repair-group") a.repair_group = need(argc, argv, i);
+    else if (k == "--group-comparison") a.group_comparison = true;
+    else if (k == "--group-report") a.group_report = need(argc, argv, i);
     else if (k == "--rip-signals") a.rip_signals = true;
     else if (k == "--quiet") a.quiet = true;
     else if (k == "--verbose") a.verbose = true;
@@ -417,6 +508,11 @@ int main(int argc, char** argv) {
     else if (k == "--pack-nets") a.pack_nets = std::atoi(need(argc, argv, i).c_str());
     else if (k == "--pack-rounds") a.pack_rounds = std::atoi(need(argc, argv, i).c_str());
     else if (k == "--plan") a.plan = true;
+    else if (k == "--plan-topology") a.plan_topology = true;
+    else if (k == "--plan-connected") a.plan_connected = a.plan_topology = true;
+    else if (k == "--protect-last-outlet") a.protect_last_outlet = true;
+    else if (k == "--topology-probe") a.topology_probe = need(argc, argv, i);
+    else if (k == "--topology-max-cells") a.topology_max_cells = need(argc, argv, i);
     else if (k == "--plan-rounds") a.plan_rounds = std::atoi(need(argc, argv, i).c_str());
     else if (k == "--plan-candidates")
       a.plan_candidates = std::atoi(need(argc, argv, i).c_str());
@@ -426,6 +522,7 @@ int main(int argc, char** argv) {
     else if (k == "--plan-lambda") a.plan_lambda = std::atof(need(argc, argv, i).c_str());
     else if (k == "--plan-legal-only") a.plan_legal_only = true;
     else if (k == "--plan-no-corridor") a.plan_no_corridor = true;
+    else if (k == "--plan-corridor-only") a.plan_corridor_only = true;
     else if (k == "--plan-strict-via") a.plan_strict_via = true;
     else if (k == "--plan-probe") a.plan_probe = need(argc, argv, i);
     else if (k == "--dru-out") a.dru_out = need(argc, argv, i);
@@ -433,7 +530,9 @@ int main(int argc, char** argv) {
     else if (k == "--gnd-no-rip") a.gnd_no_rip = true;
     else if (k == "--via-anywhere") a.via_anywhere = true;
     else if (k == "--no-stitch") a.no_stitch = true;
+    else if (k == "--stitch-source-proof") a.stitch_source_proof = true;
     else if (k == "--no-prune") a.no_prune = true;
+    else if (k == "--prune-only") a.prune_only = true;
     else if (k == "--self-check") a.self_check = true;
     else if (k == "--field-extracted") a.field_extracted = true;
     else if (k == "--track-width") a.track_width_mm = std::atof(need(argc, argv, i).c_str());
@@ -451,6 +550,7 @@ int main(int argc, char** argv) {
           std::strtoul(need(argc, argv, i).c_str(), nullptr, 10));
     else if (k == "--hole-to-hole")
       a.hole_to_hole_mm = std::atof(need(argc, argv, i).c_str());
+    else if (k == "--copper-to-hole") a.copper_to_hole = need(argc, argv, i);
     else if (k == "--edge-clearance")
       a.edge_clearance_mm = std::atof(need(argc, argv, i).c_str());
     else if (k == "--rip-pen") {
@@ -466,7 +566,30 @@ int main(int argc, char** argv) {
       usage();
     }
   }
-  if (a.board.empty() || a.output.empty()) usage();
+  if (a.board.empty() || (a.output.empty() && a.field.prefix.empty() && a.repair_group.empty() &&
+                          a.topology_probe.empty())) usage();
+  if (!a.topology_max_cells.empty() && a.topology_probe.empty()) usage();
+  if (!a.topology_probe.empty() && (!a.output.empty() || !a.report.empty() || !a.dru_out.empty() ||
+      !a.field.prefix.empty() || !a.repair_group.empty() || !a.mixed_window.empty() ||
+      !a.plan_probe.empty() || a.plan || a.plan_topology || a.prune_only || a.width_schedule != "single"))
+    usage();
+  if (a.plan_corridor_only && (!a.plan_topology || a.plan_no_corridor)) usage();
+  if (a.plan_topology && (a.output.empty() || !a.plan_probe.empty() || a.auto_refine ||
+      !a.repair_group.empty() || !a.mixed_window.empty() || a.prune_only)) usage();
+  if (!a.field.prefix.empty() && (!a.output.empty() || !a.report.empty() || !a.dru_out.empty() ||
+      !a.plan_probe.empty() || a.nets.size() != 1 || a.field.target.empty() || a.prune_only ||
+      !a.repair_group.empty())) usage();
+  if (a.fewest_turns && a.mixed_window.empty() && !a.auto_refine) usage();
+  if (a.auto_refine && !a.mixed_window.empty()) usage();
+  if (a.protect_last_outlet && !a.plan_topology && a.repair_group.empty()) usage();
+  if ((!a.mixed_window.empty() || a.auto_refine) && (a.nets.size() != 1 || a.output.empty() || a.report.empty() ||
+      !a.field.prefix.empty() || !a.repair_group.empty() || !a.plan_probe.empty() ||
+      !a.dru_out.empty() || a.prune_only || a.width_schedule != "single")) usage();
+  if (a.repair_group.empty() != a.group_report.empty() ||
+      (a.group_comparison && (a.repair_group.empty() || a.output.empty()))) usage();
+  if (!a.repair_group.empty() && (!a.report.empty() || !a.dru_out.empty() || a.prune_only ||
+                                 !a.plan_probe.empty())) usage();
+  if (a.prune_only && a.no_prune) usage();
   if (a.phase != "signals" && a.phase != "gnd") {
     std::fprintf(stderr, "error: --phase must be 'signals' or 'gnd', not '%s'\n",
                  a.phase.c_str());
@@ -556,6 +679,35 @@ int main(int argc, char** argv) {
     std::vector<ZoneIsland> zone_islands;
     auto parsed = kicad::load(a.board);
     Board& board = parsed.board;
+
+    const auto object_id = [&](const std::string& uuid) {
+      std::uint32_t id = 0;
+      for (const auto& span : parsed.spans) {
+        if (span.uuid != uuid) continue;
+        if (id) throw std::invalid_argument("ambiguous copper UUID " + uuid);
+        id = span.uid;
+      }
+      if (!id) throw std::invalid_argument("unknown copper UUID " + uuid);
+      return id;
+    };
+    for (const auto& uuid : a.protect_copper) {
+      const auto id = object_id(uuid);
+      board.items[board.pad_ids.size() + id - 1].locked = true;
+    }
+    const auto parse_mm = [](const std::string& value, const char* flag) {
+      char* end = nullptr;
+      const double mm = std::strtod(value.c_str(), &end);
+      if (end == value.c_str() || *end || !std::isfinite(mm) || std::abs(mm) > 1e6)
+        throw std::invalid_argument(std::string(flag) + ": invalid millimetre value " + value);
+      return static_cast<nm>(std::llround(mm * NM_PER_MM));
+    };
+    const auto parse_unsigned = [](const std::string& value, std::uint64_t max, const char* flag) {
+      std::uint64_t n = 0;
+      const auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+      if (ec != std::errc{} || p != value.data() + value.size() || n == 0 || n > max)
+        throw std::invalid_argument(std::string(flag) + ": invalid positive integer " + value);
+      return n;
+    };
 
     // Copper pours are part of the board's connectivity in *every* phase, not
     // just `gnd`: KiCad's DRC counts a GND pad that touches the pour as
@@ -680,6 +832,10 @@ int main(int argc, char** argv) {
     rules.via_diameter = static_cast<nm>(std::llround(a.via_diameter_mm * NM_PER_MM));
     rules.via_drill = static_cast<nm>(std::llround(a.via_drill_mm * NM_PER_MM));
     rules.hole_to_hole = static_cast<nm>(std::llround(a.hole_to_hole_mm * NM_PER_MM));
+    if (!a.copper_to_hole.empty()) {
+      rules.copper_to_hole = parse_mm(a.copper_to_hole, "--copper-to-hole");
+      if (rules.copper_to_hole < 0) throw std::invalid_argument("--copper-to-hole must be nonnegative");
+    }
     rules.edge_clearance = static_cast<nm>(std::llround(a.edge_clearance_mm * NM_PER_MM));
     rules.track_width = static_cast<nm>(std::llround(a.track_width_mm * NM_PER_MM));
 
@@ -700,6 +856,16 @@ int main(int argc, char** argv) {
     const bool phase_rips =
         a.phase == "gnd" ? !a.gnd_no_rip : a.rip_signals;
     opt.allow_rip = !a.no_rip && phase_rips;
+    opt.allow_via = !a.no_via;
+    for (const auto& name : a.rip_nets) opt.rip_nets.push_back(net_id_of(name));
+    for (const auto& uuid : a.edit_copper) opt.edit_uids.push_back(object_id(uuid));
+    for (const auto& entry : a.layer_costs) {
+      const auto eq = entry.find('=');
+      if (eq == std::string::npos) throw std::invalid_argument("--layer-cost expects LAYER=INTEGER");
+      const int layer = layer_index_of(entry.substr(0, eq));
+      opt.layer_costs[layer] = static_cast<std::uint16_t>(
+          parse_unsigned(entry.substr(eq + 1), 1000, "--layer-cost"));
+    }
     if (a.phase == "gnd" && !a.rip_pen_set) opt.rip_pen = 600;
     opt.only_nets = a.nets;
     opt.net_order = a.net_order;
@@ -845,7 +1011,7 @@ int main(int argc, char** argv) {
         if (it.net == net && it.clearance < c) it.clearance = c;
 
     opt.fanout = a.fanout;
-    opt.fanout_via = a.fanout_via;
+    opt.fanout_via = a.fanout_via && opt.allow_via;
     opt.fanout_width = a.fanout_width_mm > 0 ? as_nm(a.fanout_width_mm) : rules.track_width;
     opt.fanout_clearance = as_nm(a.fanout_clearance_mm);
     opt.fanout_length = as_nm(a.fanout_len_mm);
@@ -853,7 +1019,7 @@ int main(int argc, char** argv) {
     opt.pack_candidates = std::max(0, a.pack);
     opt.pack_nets = std::max(1, a.pack_nets);
     opt.pack_rounds = std::max(0, a.pack_rounds);
-    opt.plan_rounds = a.plan ? std::max(1, a.plan_rounds) : 0;
+    opt.plan_rounds = a.plan || a.plan_topology ? std::max(1, a.plan_rounds) : 0;
     opt.plan_candidates = std::max(1, a.plan_candidates);
     opt.plan_nets = std::max(1, a.plan_nets);
     opt.plan_cegar = std::max(0, a.plan_cegar);
@@ -861,6 +1027,10 @@ int main(int argc, char** argv) {
     opt.plan_lambda = std::max(0.0, a.plan_lambda);
     opt.plan_legal_only = a.plan_legal_only;
     opt.plan_no_corridor = a.plan_no_corridor;
+    opt.plan_corridor_only = a.plan_corridor_only;
+    opt.plan_topology = a.plan_topology;
+    opt.plan_connected = a.plan_connected;
+    opt.protect_last_outlet = a.protect_last_outlet;
     opt.plan_strict_via = a.plan_strict_via;
     opt.plan_probe_out = a.plan_probe;
 
@@ -892,6 +1062,7 @@ int main(int argc, char** argv) {
     opt.rip_pen = (a.phase == "gnd" && !a.rip_pen_set) ? 600u : a.rip_pen;
     opt.repair_budget = a.repair_budget;
     opt.stitch = !a.no_stitch;
+    opt.stitch_source_proof = a.stitch_source_proof;
     opt.prune = !a.no_prune;
     opt.self_check = a.self_check;
     opt.field_extracted = a.field_extracted;
@@ -901,6 +1072,118 @@ int main(int argc, char** argv) {
     opt.log = [&](const std::string& m) {
       if (!a.quiet) std::fprintf(stderr, "%s\n", m.c_str());
     };
+
+    if (!a.topology_probe.empty()) {
+      if (aliases(a.board, a.topology_probe))
+        throw std::invalid_argument("topology probe report aliases the input board");
+      const auto max_cells = a.topology_max_cells.empty() ? 0 :
+          parse_unsigned(a.topology_max_cells, 1'000'000'000, "--topology-max-cells");
+      const auto diagnosis = probe_topology(board, rules, opt, max_cells);
+      std::ofstream report(a.topology_probe);
+      report << diagnosis;
+      report.close();
+      if (!report) throw std::runtime_error("cannot write topology probe " + a.topology_probe);
+      return 0;
+    }
+
+    if (!a.field.prefix.empty()) {
+      if (!a.field_window.empty()) {
+        const auto xy = split_commas(a.field_window);
+        if (xy.size() != 4) throw std::invalid_argument("--field-window expects X0,Y0,X1,Y1");
+        a.field.window = Rect{parse_mm(xy[0], "--field-window"), parse_mm(xy[1], "--field-window"),
+                              parse_mm(xy[2], "--field-window"), parse_mm(xy[3], "--field-window")};
+        if (!a.field.window.valid()) throw std::invalid_argument("--field-window is reversed");
+      }
+      if (!a.field_max_cost.empty()) a.field.max_cost = static_cast<std::uint32_t>(
+          parse_unsigned(a.field_max_cost, kDistInf - 1, "--field-max-cost"));
+      if (!a.field_max_cells.empty()) a.field.max_cells =
+          parse_unsigned(a.field_max_cells, 100'000'000, "--field-max-cells");
+      if (a.width_schedule != "single")
+        throw std::invalid_argument("field probe requires one track width");
+      write_field_probe(parsed, rules, opt, net_id_of(a.nets.front()), a.field);
+      return 0;
+    }
+
+    if (!a.mixed_window.empty() || a.auto_refine) {
+      for (const auto& path : {a.output, a.output + ".tmp", a.report})
+        if (aliases(a.board, path))
+          throw std::invalid_argument("mixed window output aliases the input");
+      if (aliases(a.report, a.output) || aliases(a.report, a.output + ".tmp"))
+        throw std::invalid_argument("mixed window report aliases the board output");
+      const auto start = std::chrono::steady_clock::now();
+      const auto net = net_id_of(a.nets.front());
+      MixedRoute result;
+      if (a.auto_refine) {
+        result = route_auto_refine(board, rules, opt, net, a.fewest_turns);
+      } else {
+        const auto xy = split_commas(a.mixed_window);
+        if (xy.size() != 4) throw std::invalid_argument("--mixed-window expects X0,Y0,X1,Y1");
+        const Rect window{parse_mm(xy[0], "--mixed-window") - board.origin_x,
+                          parse_mm(xy[1], "--mixed-window") - board.origin_y,
+                          parse_mm(xy[2], "--mixed-window") - board.origin_x,
+                          parse_mm(xy[3], "--mixed-window") - board.origin_y};
+        result = route_mixed_window(board, rules, opt, net, window, a.fewest_turns);
+      }
+      const auto local = result.window;
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      const bool found = result.result == "found";
+      std::ofstream report(a.report);
+      report << "{\n  \"schema\": \"openpda-mixed-route/1\", \"status\": " << json_string(result.result)
+             << ",\n  \"automatic_window\": " << (a.auto_refine ? "true" : "false")
+             << ",\n  \"coarse_grid_nm\": " << rules.grid << ", \"fine_grid_nm\": " << rules.grid / 2
+             << ",\n  \"coarse_cells\": " << result.coarse_cells << ", \"fine_cells\": " << result.fine_cells
+             << ",\n  \"coarse_settled\": " << result.coarse_settled << ", \"fine_settled\": " << result.fine_settled
+             << ",\n  \"seconds\": " << seconds << ", \"track_cost\": " << result.tracks_cost
+             << ", \"via_cost\": " << result.vias_cost
+             << ",\n  \"turns\": " << result.turns << ", \"short_segments\": " << result.short_segments
+             << ", \"turn_search_complete\": " << (result.turn_search_complete ? "true" : "false")
+             << ",\n  \"window_nm\": [" << local.x0 + board.origin_x << ',' << local.y0 + board.origin_y
+             << ',' << local.x1 + board.origin_x << ',' << local.y1 + board.origin_y << ']'
+             << ",\n  \"seams\": [";
+      for (std::size_t i = 0; i < result.seams.size(); ++i) {
+        const auto [at, layer] = result.seams[i];
+        report << (i ? "," : "") << "[" << at.x + board.origin_x << ',' << at.y + board.origin_y
+               << ',' << json_string(copper_layer(layer, board.layers)) << "]";
+      }
+      report << "]\n}\n";
+      report.close();
+      if (!report) throw std::runtime_error("cannot write mixed window report " + a.report);
+      if (!found) return 3;
+      board.items.insert(board.items.end(), result.copper.begin(), result.copper.end());
+      write_board(a.output, parsed);
+      return 0;
+    }
+
+    if (!a.repair_group.empty()) {
+      if (aliases(a.group_report, a.board) || aliases(a.group_report, a.repair_group))
+        throw std::invalid_argument("repair group report aliases an input");
+      if (!a.output.empty()) {
+        for (const auto& path : {a.output, a.output + ".tmp"})
+          if (aliases(path, a.board) || aliases(path, a.repair_group) || aliases(path, a.group_report))
+            throw std::invalid_argument("repair group board output aliases an input or report");
+      }
+      if (!repair_group(parsed, rules, opt, a.repair_group, a.group_report,
+                        !a.output.empty() && !a.group_comparison)) return 3;
+      if (!a.output.empty()) write_board(a.output, parsed);
+      return 0;
+    }
+
+    if (a.prune_only) {
+      opt.prune_only = true;
+      opt.max_passes = 0;
+      opt.stitch = false;
+      opt.fanout = false;
+      opt.plan_rounds = opt.pack_candidates = opt.lns_rounds = 0;
+      opt.window_repair = false;
+      opt.cycles = 1;
+      a.best_of = 1;
+      a.width_schedule = "single";
+    }
+
+    const bool audit_scope = a.nets_set || a.prune_only || !a.protect_copper.empty() ||
+                             !a.edit_copper.empty() || !a.rip_nets.empty();
+    const std::vector<Item> originals = audit_scope && !a.report.empty() ? board.items
+                                                                        : std::vector<Item>{};
 
     RouteStats stats;
 
@@ -982,6 +1265,26 @@ int main(int argc, char** argv) {
           stats.pass_seconds += part.pass_seconds;
           stats.stitch_seconds += part.stitch_seconds;
           stats.plan_seconds += part.plan_seconds;
+          if (a.plan_topology) {
+            stats.plan_candidates += part.plan_candidates;
+            stats.plan_selected += part.plan_selected;
+            stats.plan_ripped += part.plan_ripped;
+            stats.plan_cegar += part.plan_cegar;
+            stats.plan_conflicts += part.plan_conflicts;
+            stats.plan_objective += part.plan_objective;
+            stats.topology_corridors += part.topology_corridors;
+            stats.topology_candidates += part.topology_candidates;
+            stats.topology_connections += part.topology_connections;
+            stats.topology_examined += part.topology_examined;
+            stats.topology_classes += part.topology_classes;
+            stats.topology_three_candidates += part.topology_three_candidates;
+            stats.topology_exact_solves += part.topology_exact_solves;
+            stats.topology_cross_pairs += part.topology_cross_pairs;
+            stats.topology_branch_alternates += part.topology_branch_alternates;
+            stats.topology_branch_unresolved += part.topology_branch_unresolved;
+            stats.topology_outlet_loss += part.topology_outlet_loss;
+            stats.topology_outlet_detour += part.topology_outlet_detour;
+          }
           stats.pack_seconds += part.pack_seconds;
           stats.window_repair_seconds += part.window_repair_seconds;
           stats.lns_seconds += part.lns_seconds;
@@ -1082,19 +1385,13 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < board.items.size(); ++i) {
       const Item& hole_a = board.items[i];
       if (hole_a.drill <= 0) continue;
-      const Rect ba = geom::bbox(hole_a);
       for (std::size_t j = i + 1; j < board.items.size(); ++j) {
         const Item& hole_b = board.items[j];
         if (hole_b.drill <= 0) continue;
         // Inherited geometry is not the router's to fix: the input board may
         // already contain a mounting hole pair inside the requested rule.
         if (hole_a.legacy && hole_b.legacy) continue;
-        if (!ba.overlaps(geom::bbox(hole_b))) continue;
-        const __int128 need =
-            static_cast<__int128>(hole_a.drill + hole_b.drill) / 2 + rules.hole_to_hole;
-        const std::int64_t dx = hole_a.a.x - hole_b.a.x;
-        const std::int64_t dy = hole_a.a.y - hole_b.a.y;
-        if (static_cast<__int128>(dx) * dx + static_cast<__int128>(dy) * dy < need * need) {
+        if (!geom::drills_clear(hole_a, hole_b, rules.hole_to_hole)) {
           ++hole_bad;
           if (hole_bad <= 8)
             std::fprintf(stderr,
@@ -1108,6 +1405,27 @@ int main(int argc, char** argv) {
                          static_cast<double>(hole_b.drill) / NM_PER_MM,
                          static_cast<double>(hole_b.a.x) / NM_PER_MM,
                          static_cast<double>(hole_b.a.y) / NM_PER_MM);
+        }
+      }
+    }
+
+    std::vector<std::string> npth_details;
+    if (rules.copper_to_hole > 0) {
+      for (std::size_t h = 0; h < board.pad_ids.size(); ++h) {
+        const Item& hole = board.items[h];
+        if (!hole.npth) continue;
+        for (const Item& it : board.items) {
+          if (it.kind == Kind::Pad || it.uid || geom::copper_hole_clear(it, hole, rules.copper_to_hole))
+            continue;
+          std::ostringstream detail;
+          detail << "{\"hole_uuid\":" << json_string(board.pad_ids[h].uuid)
+                 << ",\"hole_endpoint\":" << json_string(board.pad_ids[h].endpoint)
+                 << ",\"net\":" << json_string(board.net_names[it.net])
+                 << ",\"layer_mask\":" << unsigned(it.layer_mask)
+                 << ",\"clearance_nm\":" << std::llround(geom::clearance(it, geom::drill_shape(hole)))
+                 << ",\"start_nm\":[" << it.a.x + board.origin_x << ',' << it.a.y + board.origin_y
+                 << "],\"end_nm\":[" << it.b.x + board.origin_x << ',' << it.b.y + board.origin_y << "]}";
+          npth_details.push_back(detail.str());
         }
       }
     }
@@ -1127,12 +1445,13 @@ int main(int argc, char** argv) {
       deleted = static_cast<int>(parsed.spans.size()) - distinct;
     }
 
-    if (!bad.empty() || edge_bad > 0 || hole_bad > 0) {
+    const std::string edits = originals.empty() ? std::string{} : copper_edits(parsed, originals, board.items);
+    if (!bad.empty() || edge_bad > 0 || hole_bad > 0 || !npth_details.empty()) {
       if (a.report.size())
         write_json(a.report, stats, a, deleted, added_tracks, added_vias,
-                   static_cast<int>(bad.size()), edge_bad, hole_bad, inherited, stats.backend);
-      std::fprintf(stderr, "refusing to write: %zu clearance, %d edge and %d hole violation(s)\n",
-                   bad.size(), edge_bad, hole_bad);
+                   static_cast<int>(bad.size()), edge_bad, hole_bad, inherited, stats.backend, npth_details, edits);
+      std::fprintf(stderr, "refusing to write: %zu clearance, %d edge, %d hole and %zu copper-to-hole violation(s)\n",
+                   bad.size(), edge_bad, hole_bad, npth_details.size());
       for (std::size_t i = 0; i < bad.size() && i < 8; ++i) {
         const auto& x = board.items[bad[i].first];
         const auto& y = board.items[bad[i].second];
@@ -1176,22 +1495,10 @@ int main(int argc, char** argv) {
       if (a.verbose) std::fprintf(stderr, "wrote custom rules: %s\n", a.dru_out.c_str());
     }
 
-    const std::string text = kicad::rewrite(parsed, board.items);
-    const std::string temp_board = a.output + ".tmp";
-    std::ofstream out(temp_board, std::ios::binary);
-    if (!out) throw std::runtime_error("cannot write " + temp_board);
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    out.close();
-    if (!out) throw std::runtime_error("short write to " + temp_board);
-    {
-      std::error_code ec;
-      std::filesystem::remove(a.output, ec);
-      std::filesystem::rename(temp_board, a.output, ec);
-      if (ec) throw std::runtime_error("cannot replace " + a.output + ": " + ec.message());
-    }
+    write_board(a.output, parsed);
     if (a.report.size())
       write_json(a.report, stats, a, deleted, added_tracks, added_vias,
-                 static_cast<int>(bad.size()), edge_bad, hole_bad, inherited, stats.backend);
+                 static_cast<int>(bad.size()), edge_bad, hole_bad, inherited, stats.backend, npth_details, edits);
 
     std::printf(
         "{\"phase\": \"%s\", \"open_before_total\": %d, \"open_after_total\": %d, "
@@ -1202,6 +1509,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(stats.ripped), stats.seconds, stats.passes,
         stats.backend.c_str());
     return 0;
+  } catch (const std::invalid_argument& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "fatal: %s\n", e.what());
     return 1;

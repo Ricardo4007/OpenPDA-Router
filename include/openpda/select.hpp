@@ -9,8 +9,8 @@
 // is a small 0-1 program.  This module solves it without a dependency: the
 // candidates split into connected components of the conflict graph, each
 // component is small (a handful of paths), and a branch-and-bound over the
-// component is exact.  Large or nogood-constrained instances fall back to
-// gain-ordered greedy plus a 1-opt pass; the result then reports
+// component is exact when the search finishes. For small instances callers
+// can keep the exact model during nogood refinement. The greedy fallback reports
 // `proven_optimal = false` so the caller can say so in the log.
 #pragma once
 
@@ -43,6 +43,8 @@ struct SelectProblem {
   /// A nogood lists candidates that may not all be chosen.  The planner adds
   /// one after a batch that the exact geometry or the repair pass rejected.
   std::vector<std::vector<int>> nogoods;
+  bool exact_nogoods = false;
+  bool shared_resources = false;  ///< charge a physical branch once per selected batch
 };
 
 struct SelectResult {

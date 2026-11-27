@@ -41,6 +41,7 @@
 //     exclude vias has to say so separately.
 
 #include "openpda/raster.hpp"
+#include "openpda/geom.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -97,6 +98,12 @@ constexpr std::uint8_t kViaBlocked = 0;
                             static_cast<double>(r.via_to_own_pad));
   }
   if (item.drill > 0) out = std::max(out, hole_reach(r, item));
+  if (item.npth && r.copper_to_hole > 0) {
+    const double drill_extent = static_cast<double>(std::max(item.drill, item.drill_y)) / 2.0 +
+        std::hypot(static_cast<double>(item.drill_offset.x), static_cast<double>(item.drill_offset.y));
+    out = std::max(out, drill_extent + static_cast<double>(r.copper_to_hole) +
+                           static_cast<double>(std::max(r.track_width, r.via_diameter)) / 2.0 + kMargin);
+  }
   return out;
 }
 
@@ -204,6 +211,7 @@ struct Core {
 /// keeps the scan conversion, the ownership fold and the via rules in exactly
 /// one place.
 struct Window {
+  const Grid* grid = nullptr;
   std::uint32_t* cell = nullptr;  ///< `layers` planes of packed cells
   std::uint8_t* via = nullptr;    ///< 1 plane
   int stride = 0;                 ///< bytes between consecutive rows
@@ -350,7 +358,9 @@ void paint_via_blocked(const Window& w, int iy, int ix0, int ix1) {
 /// Port of `_mark`.
 void mark_item(Window& w, const Item& item, const Rules& rules, double g) {
   const std::uint8_t net = occ_net(item);
-  const bool is_fixed = item.fixed();
+  const bool is_fixed = item.fixed() || (w.grid &&
+      (w.grid->protected_nets[net] || (!w.grid->editable_uids.empty() && item.uid &&
+       !std::ranges::binary_search(w.grid->editable_uids, item.uid))));
 
   // Track planes: clearance + half track width.  An explicit clearance on the
   // item (pad override, --net-clearance, neckdown) replaces the board default;
@@ -391,6 +401,20 @@ void mark_item(Window& w, const Item& item, const Rules& rules, double g) {
   if (item.drill > 0) {
     // Hole-to-hole applies to every drilled item, pads and vias alike.
     scan(disc_of(item.a, hole_reach(rules, item)), g, w.x0, w.y0, w.x1, w.y1,
+         [&](int iy, int ix0, int ix1) { paint_via_blocked(w, iy, ix0, ix1); });
+  }
+  if (item.npth && rules.copper_to_hole > 0) {
+    const Item hole = geom::drill_shape(item);
+    const auto clearance = static_cast<double>(rules.copper_to_hole);
+    scan(core_of(hole, clearance + half), g, w.x0, w.y0, w.x1, w.y1,
+         [&](int iy, int ix0, int ix1) {
+           for (int layer = 0; layer < w.layers; ++layer) {
+             if (!hole.on_layer(layer)) continue;
+             paint_occ(w, layer, iy, ix0, ix1, net);
+             paint_fixed(w, layer, iy, ix0, ix1);
+           }
+         });
+    scan(core_of(hole, clearance + vhalf), g, w.x0, w.y0, w.x1, w.y1,
          [&](int iy, int ix0, int ix1) { paint_via_blocked(w, iy, ix0, ix1); });
   }
 }
@@ -787,6 +811,16 @@ void paint_via_guards_planes(std::uint8_t* via_plane, std::uint8_t* near_plane, 
     block(static_cast<double>(item.a.x), static_cast<double>(item.a.y), rho);
     paint_any(static_cast<double>(item.a.x), static_cast<double>(item.a.y), rho);
   }
+  if (item.npth && rules.copper_to_hole > 0) {
+    const Item hole = geom::drill_shape(item);
+    const double grow = static_cast<double>(rules.copper_to_hole) +
+                        static_cast<double>(rules.via_diameter) / 2.0 + kMargin;
+    scan(core_of(hole, grow), g, 0, 0, width - 1, height - 1,
+         [&](int y, int x0, int x1) {
+           std::fill_n(via_plane + static_cast<std::size_t>(y) * width + x0, x1 - x0 + 1, 0);
+           std::fill_n(near_plane + static_cast<std::size_t>(y) * width + x0, x1 - x0 + 1, 255);
+         });
+  }
 }
 
 void paint_via_guards(Grid& grid, const Item& item, const Rules& rules, double g) {
@@ -797,6 +831,7 @@ void paint_via_guards(Grid& grid, const Item& item, const Rules& rules, double g
 /// Mark one item into the whole board.
 void mark_full(Grid& grid, const Item& item, const Rules& rules, double g) {
   Window w;
+  w.grid = &grid;
   w.cell = grid.cells.data();
   w.via = grid.via_ok.data();
   w.stride = grid.W;
@@ -903,6 +938,10 @@ void block(Grid& grid, int layer, int x, int y) {
     mix(static_cast<std::uint64_t>(it.hx));
     mix(static_cast<std::uint64_t>(it.hy));
     mix(static_cast<std::uint64_t>(it.drill));
+    mix(static_cast<std::uint64_t>(it.drill_y));
+    mix(static_cast<std::uint64_t>(it.drill_offset.x));
+    mix(static_cast<std::uint64_t>(it.drill_offset.y));
+    mix(it.npth);
     mix(static_cast<std::uint64_t>(it.clearance));
     mix(std::bit_cast<std::uint64_t>(it.ca));
     mix(std::bit_cast<std::uint64_t>(it.sa));
@@ -916,7 +955,7 @@ void block(Grid& grid, int layer, int x, int y) {
 /// holes can be ripped and must therefore not live in the base).
 void paint_guards_cached(Grid& grid, std::span<const Item> items, const Rules& rules,
                          double g) {
-  const std::uint64_t sig = pad_guard_signature(items);
+  const std::uint64_t sig = pad_guard_signature(items) ^ static_cast<std::uint64_t>(rules.copper_to_hole);
   const std::size_t cells = grid.via_ok_fixed.size();
   if (!grid.guard_base_valid || grid.guard_base_sig != sig ||
       grid.via_ok_fixed_base.size() != cells || grid.pad_near_base.size() != cells) {
@@ -1004,6 +1043,7 @@ void build(Grid& grid, std::span<const Item> items, const Rules& rules) {
       const int y1 = y0 + rows - 1;
       band.begin(y0, rows);
       Window w = band.window();
+      w.grid = &grid;
       for (int i = 0; i < count; ++i) {
         const CellRect& box = bounds[static_cast<std::size_t>(i)];
         if (box.empty() || box.y1 < y0 || box.y0 > y1) continue;

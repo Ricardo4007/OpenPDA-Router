@@ -727,7 +727,10 @@ int main(int argc, char** argv) {
     std::printf("SKIP: the parser fixture is a local test input and is not part of\n");
     std::printf("      the repository; pass a board as argv[1] or place the fixture\n");
     std::printf("      described in tests/fixtures/README.md there.\n");
-    return EXIT_SUCCESS;
+    run_synthetic();
+    run_footprint_frame();
+    run_zones();
+    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   std::printf("board  %s\n", path.string().c_str());
 
@@ -742,6 +745,33 @@ int main(int argc, char** argv) {
   std::printf("size   %.4f x %.4f mm\n", mm(board.width), mm(board.height));
   std::printf("items  %zu segments, %zu vias, %zu pads (%zu items, %zu track spans)\n",
               counts.segments, counts.vias, counts.pads, board.items.size(), parsed.spans.size());
+
+  if (path.filename() == "N32-Control.kicad_pcb") {
+    check(counts.pads == board.pad_ids.size(), "N32 tracks physical pad identities");
+    check(counts.segments + counts.vias == parsed.spans.size(), "N32 tracks have surgical spans");
+    check(net_of(board, "GND") && net_of(board, "/PB1") && net_of(board, "/SWCLK"),
+          "N32 contains the Stage 5 regression nets");
+    check(std::ranges::any_of(board.items, [](const Item& i) { return i.npth && i.drill > 0; }),
+          "N32 models actual NPTH drills");
+    check(rewrite(parsed, board.items) == raw, "N32 unmodified rewrite is byte-identical");
+    std::vector<Item> candidate = board.items;
+    const auto one = std::ranges::find_if(candidate, [&](const Item& i) {
+      return i.uid && !i.locked && i.kind == Kind::Segment && i.net == net_of(board, "/PB1");
+    });
+    check(one != candidate.end(), "N32 includes editable PB1 copper");
+    if (one != candidate.end()) {
+      const auto& span = parsed.spans[one->uid - 1];
+      candidate.erase(one);
+      const auto changed = rewrite(parsed, candidate);
+      check(!span.uuid.empty() && changed.find(span.uuid) == std::string::npos,
+            "N32 surgically removes the selected copper UUID");
+    }
+    run_synthetic();
+    run_footprint_frame();
+    run_zones();
+    std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
 
   // ---------------------------------------------------------------- [1] counts
   heading("1  counts and structure");

@@ -2,21 +2,33 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
 #include <queue>
 
 namespace openpda {
 namespace {
 
+double resource_cost(const SelectProblem& p, int id) {
+  const auto index = static_cast<std::size_t>(id);
+  return index < p.resource_cost.size() ? p.resource_cost[index] : 1.0;
+}
+
 [[nodiscard]] double gain_of(const SelectProblem& p, int i) {
   const SelectCandidate& c = p.candidates[static_cast<std::size_t>(i)];
   double cost = 0.0;
-  for (std::size_t k = 0; k < c.uses.size(); ++k) {
+  for (std::size_t k = 0; !p.shared_resources && k < c.uses.size(); ++k) {
     if (k != 0 && c.uses[k] == c.uses[k - 1]) continue;  // uses is sorted by caller
-    const std::size_t r = static_cast<std::size_t>(c.uses[k]);
-    cost += r < p.resource_cost.size() ? p.resource_cost[r] : 1.0;
+    cost += resource_cost(p, c.uses[k]);
   }
   return c.value - p.lambda * cost - p.mu * static_cast<double>(c.vias);
+}
+
+double claim(const SelectProblem& p, const SelectCandidate& candidate, std::map<int, int>& use) {
+  double cost = 0;
+  for (const int id : candidate.uses)
+    if (!use[id]++) cost += resource_cost(p, id);
+  return cost * p.lambda;
 }
 
 struct Bits {
@@ -120,7 +132,10 @@ class ComponentSolver {
     if (ok) {
       cur_.push_back(g);
       chosen_[static_cast<std::size_t>(g)] = 1;
-      dfs(i + 1, value + gain_[static_cast<std::size_t>(i)]);
+      const double extra = p_.shared_resources ? claim(p_, c, resources_) : 0;
+      dfs(i + 1, value + gain_[static_cast<std::size_t>(i)] - extra);
+      if (p_.shared_resources)
+        for (const int resource : c.uses) --resources_[resource];
       chosen_[static_cast<std::size_t>(g)] = 0;
       cur_.pop_back();
     }
@@ -136,6 +151,7 @@ class ComponentSolver {
   std::vector<char> chosen_;
   std::vector<int> cur_;
   std::vector<int> best_;
+  std::map<int, int> resources_;
   double best_value_ = 0.0;
   long long node_limit_ = 0;
   long long visited_ = 0;
@@ -158,6 +174,7 @@ SelectResult greedy_solve(const SelectProblem& p, const std::vector<double>& gai
   });
 
   std::vector<char> chosen(static_cast<std::size_t>(n), 0);
+  std::map<int, int> resources;
   auto can_add = [&](int c) {
     if (gain[static_cast<std::size_t>(c)] <= 0.0) return false;
     for (int j = 0; j < n; ++j) {
@@ -176,11 +193,21 @@ SelectResult greedy_solve(const SelectProblem& p, const std::vector<double>& gai
     return !bad;
   };
 
-  for (const int c : order)
-    if (can_add(c)) chosen[static_cast<std::size_t>(c)] = 1;
+  for (const int c : order) {
+    if (!can_add(c)) continue;
+    if (p.shared_resources) {
+      const double extra = claim(p, p.candidates[c], resources);
+      if (extra >= gain[c]) {
+        for (const int resource : p.candidates[c].uses) --resources[resource];
+        continue;
+      }
+      out.objective -= extra;
+    }
+    chosen[static_cast<std::size_t>(c)] = 1;
+  }
 
   // 1-opt: replace one chosen candidate with a better one that still fits.
-  for (int pass = 0; pass < 3; ++pass) {
+  for (int pass = 0; !p.shared_resources && pass < 3; ++pass) {
     bool improved = false;
     for (int c = 0; c < n && !improved; ++c) {
       if (!chosen[static_cast<std::size_t>(c)]) continue;
@@ -238,6 +265,16 @@ SelectResult select_candidates(const SelectProblem& problem) {
           problem.candidates[static_cast<std::size_t>(j)].group)
         link(i, j);
 
+  if (problem.shared_resources) {
+    std::map<int, int> first;
+    for (int i = 0; i < n; ++i) {
+      if (gain[i] <= 0) continue;
+      for (const int resource : problem.candidates[i].uses) {
+        const auto [it, inserted] = first.try_emplace(resource, i);
+        if (!inserted) link(it->second, i);
+      }
+    }
+  }
   for (auto& v : adj) {
     std::sort(v.begin(), v.end());
     v.erase(std::unique(v.begin(), v.end()), v.end());
@@ -260,7 +297,10 @@ SelectResult select_candidates(const SelectProblem& problem) {
     comps.push_back(std::move(comp));
   }
 
-  const bool exact_allowed = problem.nogoods.empty();
+  const bool exact_allowed = problem.nogoods.empty() ||
+      (problem.exact_nogoods && std::ranges::all_of(comps, [](const auto& group) {
+        return group.size() <= 64;
+      }));
   if (!exact_allowed) {
     SelectResult r = greedy_solve(problem, gain);
     r.components = static_cast<int>(comps.size());

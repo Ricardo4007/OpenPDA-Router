@@ -16,6 +16,7 @@
 # run against whatever board is available locally.  Only test sources and the
 # harness are tracked.
 /tests/hades/
+/tests/n32/
 /tests/**/*.kicad_pcb
 
 # Object files, binaries and LLVM instrumentation

@@ -122,6 +122,17 @@ void cross_check_case(std::uint32_t seed, int n, int groups, int nres) {
 
 int main() {
   {
+    SelectProblem shared;
+    shared.lambda = 1;
+    shared.mu = 0;
+    shared.shared_resources = true;
+    shared.resource_cost = {1.4};
+    shared.candidates = {{0, 1.0, {}, {0, 0}, 0}, {1, 1.0, {}, {0}, 0}};
+    const auto solved = openpda::select_candidates(shared);
+    CHECK(solved.proven_optimal && solved.chosen.size() == 2 && std::abs(solved.objective - 0.6) < 1e-8,
+          "two candidates pay once for the same physical branch");
+  }
+  {
     // One group, two alternatives: exactly one is chosen.
     SelectProblem p;
     p.resource_cost = {1.0};
@@ -166,6 +177,12 @@ int main() {
     const SelectResult r = openpda::select_candidates(p);
     CHECK(r.chosen.size() == 1, "nogood removes one of the pair");
     CHECK(std::fabs(r.objective - 1.0) < 1e-9, "nogood objective is one connection");
+    p.exact_nogoods = true;
+    p.candidates.push_back({2, 0.5, {}, {}, 0});
+    p.nogoods.push_back({1, 2});
+    const auto exact = openpda::select_candidates(p);
+    CHECK(exact.proven_optimal && (exact.chosen == std::vector<int>{0, 2}),
+          "small CEGAR instances retain exact selection after adding nogoods");
   }
   {
     // A ripped item is charged: two clean connections (2.0) plus one that
