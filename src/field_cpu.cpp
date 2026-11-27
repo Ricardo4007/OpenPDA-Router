@@ -413,6 +413,143 @@ bool source_component_excludes_targets(const FieldSpec& spec,
                       [&](int t) { return visited.contains(t); });
 }
 
+// For an exhausted field the caller observes only the reachability verdict and
+// the number of finite distances. Count reachable cells by a horizontal-run
+// BFS. Every cell in shell h has a path of at most 15 + 16*h original edges.
+std::optional<std::uint64_t> count_unreachable_repair_field(
+    const FieldSpec& spec, std::span<const std::int32_t> targets) {
+  const Grid& grid = *spec.grid;
+  if (spec.sources.empty() || spec.window.valid() || spec.diagnostics || spec.allow || spec.via_allow ||
+      spec.layer_costs != kUnitLayerCosts || grid.L < 2 || grid.L > 4 ||
+      !std::ranges::all_of(spec.layer_dirs, [](auto m) { return m == kAllDirections; }))
+    return std::nullopt;
+  constexpr int width_bits = 16;
+  constexpr std::size_t max_words = 700'000;
+  const auto stride64 = (static_cast<std::uint64_t>(grid.W) + width_bits - 1) / width_bits + 2;
+  const auto layer_words64 = (static_cast<std::uint64_t>(grid.H) + 2) * stride64;
+  if (layer_words64 * grid.L > max_words) return std::nullopt;
+  // Most repairs have a route. Run the cheaper source-side exclusion test
+  // before allocating the target-side support planes.
+  if (!source_component_excludes_targets(spec, targets)) return std::nullopt;
+  const int stride = static_cast<int>(stride64), layer_words = static_cast<int>(layer_words64);
+  const int word_count = layer_words * grid.L;
+  using Word = std::uint16_t;
+  constexpr unsigned low_bit = 1u, high_bit = 1u << (width_bits - 1);
+  struct Event { int word; Word cells; };
+  std::vector<Word> allowed(word_count), via(layer_words), seen(word_count), pending(word_count);
+  std::vector<int> next;
+  std::vector<Event> current;
+  next.reserve(word_count);
+  current.reserve(word_count);
+  std::uint64_t max_entry = 0;
+  for (int y = 0; y < grid.H; ++y) {
+    for (int start = 0, block = (y + 1) * stride + 1; start < grid.W; start += width_bits, ++block) {
+      Word permitted[4]{}, via_cells = 0;
+      const int end = std::min(width_bits, grid.W - start);
+      for (int dx = 0; dx < end; ++dx) {
+        const Word bit = static_cast<Word>(1u << dx);
+        const int rem = y * grid.W + start + dx;
+        bool own = false, fixed = false, conflict = false;
+        for (int layer = 0; layer < grid.L; ++layer) {
+          const auto cell = grid.cells[layer * grid.N + rem];
+          const auto net = cell_word_occ(cell);
+          const bool is_fixed = cell_word_fixed(cell) != 0;
+          own |= net == spec.net;
+          fixed |= is_fixed;
+          conflict |= net == kOccConflict;
+          if (!passable(grid, spec, layer * grid.N + rem, layer)) continue;
+          permitted[layer] |= bit;
+          if (net != 0 && net != spec.net) {
+            const auto fee = static_cast<std::uint64_t>(spec.rip_pen) + cell_word_hist(cell);
+            max_entry = std::max(max_entry, fee);
+          }
+        }
+        if (spec.allow_via && !conflict &&
+            (grid.via_ok[rem] || (!fixed && (spec.permissive_via || (own && grid.via_ok_fixed[rem])))))
+          via_cells |= bit;
+      }
+      for (int layer = 0; layer < grid.L; ++layer)
+        allowed[layer * layer_words + block] = permitted[layer];
+      via[block] = via_cells;
+    }
+  }
+  const auto location = [&](int cell) {
+    const int layer = cell / grid.N, rem = cell - layer * grid.N;
+    const int y = rem / grid.W, x = rem - y * grid.W;
+    return std::pair{layer * layer_words + (y + 1) * stride + 1 + x / width_bits,
+                     static_cast<Word>(1u << (x % width_bits))};
+  };
+  std::uint64_t reached = 0;
+  const auto offer = [&](int word, unsigned seed) {
+    const unsigned pass = allowed[word];
+    seed &= pass & ~static_cast<unsigned>(seen[word]);
+    if (!seed) return;
+    // Within each contiguous passable run touching a seed, all cells can be
+    // joined using at most 15 horizontal moves. Propagate in both directions.
+    unsigned filled = pass;
+    const unsigned lowest_bit = pass & (0u - pass);
+    const bool single_run = (pass & (pass + lowest_bit)) == 0;
+    if (!single_run) {
+      unsigned left = seed, right = seed, left_mask = pass, right_mask = pass;
+      for (unsigned shift : {1u, 2u, 4u, 8u}) {
+        left |= (left << shift) & left_mask;
+        right |= (right >> shift) & right_mask;
+        left_mask &= left_mask << shift;
+        right_mask &= right_mask >> shift;
+      }
+      filled = left | right;
+    }
+    const Word fresh = static_cast<Word>(filled & ~static_cast<unsigned>(seen[word]));
+    if (!pending[word]) next.push_back(word);
+    pending[word] |= fresh;
+    seen[word] |= fresh;
+    reached += std::popcount(static_cast<unsigned>(fresh));
+  };
+  for (int t : targets) {
+    if (t < 0 || static_cast<std::size_t>(t) >= grid.cells.size()) continue;
+    const auto [word, bit] = location(t);
+    offer(word, bit);
+  }
+  const auto max_cost = max_entry + std::max(kCostDiagonal, spec.allow_via ? spec.via_cost : 0u);
+  // A witness below the sentinel for every visited cell proves the exact
+  // number of finite distances, even though their individual prices are unused.
+  const auto max_edges = (static_cast<std::uint64_t>(kDistInf) - 1) / max_cost;
+  std::uint64_t witness_edges = width_bits - 1;
+  while (!next.empty()) {
+    if (witness_edges > max_edges) return std::nullopt;
+    current.clear();
+    for (const int word : next) {
+      current.push_back({word, pending[word]});
+      pending[word] = 0;
+    }
+    next.clear();
+    for (const auto& event : current) {
+      const int word = event.word;
+      const unsigned bits = event.cells;
+      if (bits & low_bit) offer(word - 1, high_bit);
+      if (bits & high_bit) offer(word + 1, low_bit);
+      for (const int dy : {-stride, stride}) {
+        offer(word + dy, bits | (bits << 1) | (bits >> 1));
+        if (bits & low_bit) offer(word + dy - 1, high_bit);
+        if (bits & high_bit) offer(word + dy + 1, low_bit);
+      }
+      const int rem = word % layer_words;
+      const unsigned vias = bits & via[rem];
+      if (vias)
+        for (int layer = 0; layer < grid.L; ++layer)
+          if (layer * layer_words + rem != word) offer(layer * layer_words + rem, vias);
+    }
+    witness_edges += width_bits;
+  }
+  // Also independently establish source disjointness before publishing.
+  for (int s : spec.sources) {
+    if (s < 0 || static_cast<std::size_t>(s) >= grid.cells.size()) continue;
+    const auto [word, bit] = location(s);
+    if (seen[word] & bit) return std::nullopt;
+  }
+  return reached;
+}
+
 namespace {
 
 constexpr std::uint32_t kEntryMask = (std::uint32_t{1} << 26) - 1;
@@ -423,6 +560,15 @@ constexpr std::uint32_t kLeftEdge = std::uint32_t{1} << 30;
 constexpr std::uint32_t kRightEdge = std::uint32_t{1} << 31;
 constexpr std::uint64_t kPrepareAfterSettled = 8192;
 constexpr std::size_t kMaxPreparedCells = 8'000'000;
+
+// The prepared loop owns the heap until this field completes. Entries left
+// by the general loop are ordinary cell indices, with the tag bits zero.
+enum class Arrival : int { untagged, north, northwest, northeast, south,
+                           southwest, southeast, west, east, via };
+constexpr int kCellIdBits = 24;
+constexpr int kCellIdMask = (1 << kCellIdBits) - 1;
+static_assert(kMaxPreparedCells <= kCellIdMask + 1);
+static_assert(static_cast<int>(Arrival::via) <= (INT32_MAX >> kCellIdBits));
 
 // Each worker owns its allocation, including row flags. Limit their combined
 // capacity so several large simultaneous fields can fall back to the same heap.
@@ -520,8 +666,9 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
   };
 
   while (!heap.empty()) {
-    const auto [distance, cell] = heap.pop();
+    const auto [distance, tagged_cell] = heap.pop();
     if (distance > best_source) break;
+    const int cell = tagged_cell & kCellIdMask;
     if (distance > dist[cell]) continue;
     ++settled;
 
@@ -540,33 +687,63 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
     if (source_bits && ((source_bits[cell >> 6] >> (cell & 63)) & 1u))
       best_source = distance;
 
-    const auto relax = [&](int next, std::uint32_t step) {
+    const auto relax = [&](int next, std::uint32_t step, Arrival arrival) {
+      const auto lower = static_cast<std::uint64_t>(distance) + step;
+      if (dist[next] <= lower) return;
       const auto entry = entries[next] & kEntryMask;
       if (entry == kEntryMask) return;
-      const auto candidate = static_cast<std::uint64_t>(distance) + step + entry;
+      const auto candidate = lower + entry;
       if (candidate < dist[next]) {
         dist[next] = static_cast<std::uint32_t>(candidate);
-        heap.push(dist[next], next);
+        heap.push(dist[next], next | (static_cast<int>(arrival) << kCellIdBits));
       }
     };
 
-    // Preserve the ordinary loop's neighbour insertion order, including vias.
+    // For p -> cell -> next, p can reach a shared neighbour directly for
+    // at most 14 plus its entry cost. Going through cell costs at least 20
+    // plus the same entry cost. The direct relaxation (or an earlier one
+    // dominating it) already set an equal or better bound.
     const auto flags = entries[cell];
-    if (!(flags & kTopEdge)) {
-      relax(cell - width, kCostStraight);
-      if (!(flags & kLeftEdge)) relax(cell - width - 1, kCostDiagonal);
-      if (!(flags & kRightEdge)) relax(cell - width + 1, kCostDiagonal);
+    const auto planar = [&]<int from_dx, int from_dy>() {
+      const auto move = [&]<int dx, int dy, Arrival tag>() {
+        constexpr int x_from_parent = from_dx + dx;
+        constexpr int y_from_parent = from_dy + dy;
+        if constexpr ((from_dx == 0 && from_dy == 0) || x_from_parent < -1 ||
+                      x_from_parent > 1 || y_from_parent < -1 || y_from_parent > 1) {
+          constexpr auto boundary = (dx < 0 ? kLeftEdge : dx > 0 ? kRightEdge : 0u) |
+                                    (dy < 0 ? kTopEdge : dy > 0 ? kBottomEdge : 0u);
+          if (!(flags & boundary))
+            relax(cell + dy * width + dx, dx && dy ? kCostDiagonal : kCostStraight, tag);
+        }
+      };
+      // Keep the order of all successful queue insertions, including ties.
+      move.template operator()<0, -1, Arrival::north>();
+      move.template operator()<-1, -1, Arrival::northwest>();
+      move.template operator()<1, -1, Arrival::northeast>();
+      move.template operator()<0, 1, Arrival::south>();
+      move.template operator()<-1, 1, Arrival::southwest>();
+      move.template operator()<1, 1, Arrival::southeast>();
+      move.template operator()<-1, 0, Arrival::west>();
+      move.template operator()<1, 0, Arrival::east>();
+    };
+    const auto arrival = static_cast<Arrival>(tagged_cell >> kCellIdBits);
+    switch (arrival) {
+      case Arrival::north:     planar.template operator()<0, -1>(); break;
+      case Arrival::northwest: planar.template operator()<-1, -1>(); break;
+      case Arrival::northeast: planar.template operator()<1, -1>(); break;
+      case Arrival::south:     planar.template operator()<0, 1>(); break;
+      case Arrival::southwest: planar.template operator()<-1, 1>(); break;
+      case Arrival::southeast: planar.template operator()<1, 1>(); break;
+      case Arrival::west:      planar.template operator()<-1, 0>(); break;
+      case Arrival::east:      planar.template operator()<1, 0>(); break;
+      default:                 planar.template operator()<0, 0>(); break;
     }
-    if (!(flags & kBottomEdge)) {
-      relax(cell + width, kCostStraight);
-      if (!(flags & kLeftEdge)) relax(cell + width - 1, kCostDiagonal);
-      if (!(flags & kRightEdge)) relax(cell + width + 1, kCostDiagonal);
-    }
-    if (!(flags & kLeftEdge)) relax(cell - 1, kCostStraight);
-    if (!(flags & kRightEdge)) relax(cell + 1, kCostStraight);
-    if (flags & kViaAllowed) {
+    // A through via already offered every allowed layer at this coordinate.
+    // A second via cannot improve any price, even if both via costs are zero.
+    if (arrival != Arrival::via && (flags & kViaAllowed)) {
       for (int other = 0; other < Layers; ++other)
-        if (other != layer) relax(other * cells_per_layer + column_cell, spec.via_cost);
+        if (other != layer)
+          relax(other * cells_per_layer + column_cell, spec.via_cost, Arrival::via);
     }
   }
 }

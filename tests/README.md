@@ -30,6 +30,12 @@ distance plane, the early-stop distance and settled-cell count. The index
 self-check covers an appended bridge, a foreign net, geometry replacement,
 reordering and deletion after the component cache has been populated.
 
+The second-round tests compare the exhaustive weighted repair count against
+run-based connectivity with both zero- and positive-price vias, overflow
+and directional fallbacks. A dense set of coincident rails exercises the
+prune graph's incidence budget. Raster tests compare cached borders with
+a direct paint after changing the track width, via diameter and outline.
+
 ## Suites
 
 | file | covers |

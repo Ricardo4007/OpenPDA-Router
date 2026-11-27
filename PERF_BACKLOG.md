@@ -28,6 +28,13 @@ row cost preparation, exact word-parallel wavefronts, per-item pour
 membership and incremental same-net connectivity. Record results and
 acceptance decisions in [the tuning log](PERF_TUNING_LOG.md).
 
+Round two measured changed-boundary octile transfers on 8×8 tiles, selective
+prune graph updates, and the cost of constructing field sources. Only 6.66%
+of macro activations qualified for sparse transfer-row reuse. The retained
+work instead removes dominated neighbour relaxations, reuses contact information
+within a prune round, and counts reachable cells directly on eligible, proven
+unreachable final stitches. [Second-round data](PERF_TUNING_LOG.md#tenfold-exploration-second-round-2026-11-27)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

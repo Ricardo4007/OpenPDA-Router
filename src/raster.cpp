@@ -51,6 +51,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -112,14 +113,6 @@ constexpr std::uint8_t kViaBlocked = 0;
   if (item.net == 0) return kOccFree;
   if (item.net >= kOccConflict) return kOccFree;  // see the file comment
   return static_cast<std::uint8_t>(item.net);
-}
-
-/// Fold two cell values.  Identical to marking the two claims one after the
-/// other: free is the identity and two different nets collapse to a conflict.
-[[nodiscard]] std::uint8_t fold_occ(std::uint8_t a, std::uint8_t b) {
-  if (a == kOccFree) return b;
-  if (b == kOccFree) return a;
-  return a == b ? a : kOccConflict;
 }
 
 // ---------------------------------------------------------------- shape model
@@ -614,12 +607,87 @@ void validate(const Grid& grid, const char* caller) {
 
 /// `_rasterise_all`'s starting point: every cell free, nothing fixed, a via may
 /// sit everywhere, then the edge border.
+// The board outline is shared by every layer. Keep the exact blocked runs,
+// including disconnected board islands. History must survive each replay.
+struct BorderRuns {
+  using Run = std::pair<int, int>;
+  std::vector<Run> track, via;
+  bool valid = false;
+  std::vector<std::vector<Pt>> outline;
+  nm pitch = 0, clearance = 0, track_width = 0, via_diameter = 0;
+  int width = 0, height = 0;
+
+  bool matches(const Grid& g, const Rules& rules) const {
+    return valid && pitch == g.cell && width == g.W && height == g.H &&
+           clearance == rules.edge_clearance && track_width == rules.track_width &&
+           via_diameter == rules.via_diameter && outline == g.outline;
+  }
+
+  void capture(const Grid& g, const Rules& rules) {
+    valid = false;
+    track.clear();
+    via.clear();
+    std::size_t vertices = 0;
+    constexpr std::size_t max_vertices = 16'384;
+    if (g.outline.size() > max_vertices) return;
+    for (const auto& ring : g.outline) {
+      if (ring.size() > max_vertices - vertices) return;
+      vertices += ring.size();
+    }
+    auto collect = [&](std::vector<Run>& spans, auto blocked) {
+      int i = 0;
+      while (i < g.N) {
+        while (i < g.N && !blocked(i)) ++i;
+        const int first = i;
+        while (i < g.N && blocked(i)) ++i;
+        if (i != first) {
+          if (spans.size() == 65'536) return false;
+          spans.emplace_back(first, i - first);
+        }
+      }
+      return true;
+    };
+    if (!collect(track, [&](int i) { return cell_word_fixed(g.cells[i]) != 0; }) ||
+        !collect(via, [&](int i) { return g.via_ok[i] == kViaBlocked; })) return;
+    width = g.W;
+    height = g.H;
+    pitch = g.cell;
+    clearance = rules.edge_clearance;
+    track_width = rules.track_width;
+    via_diameter = rules.via_diameter;
+    outline = g.outline;
+    valid = true;
+  }
+
+  void paint(Grid& g) const {
+    for (int layer = 0; layer < g.L; ++layer) {
+      auto* plane = g.cells.data() + static_cast<std::size_t>(layer) * g.N;
+      for (const auto& [first, size] : track)
+        for (int dx = 0; dx < size; ++dx)
+          plane[first + dx] |= pack_cell(kOccConflict, kFixedCell, 0);
+    }
+    for (const auto& [first, size] : via)
+      std::memset(g.via_ok.data() + first, kViaBlocked, size);
+  }
+};
+
 void make_pristine(Grid& grid, const Rules& rules) {
   for (std::uint32_t& c : grid.cells) c &= kCellHistMask;
   std::memset(grid.via_ok.data(), kViaOk, grid.via_ok.size());
   std::memset(grid.via_ok_fixed.data(), kViaOk, grid.via_ok_fixed.size());
   std::memset(grid.pad_near.data(), 0, grid.pad_near.size());
-  mark_border(grid, rules);
+  thread_local BorderRuns border;
+  if (border.matches(grid, rules)) {
+    border.paint(grid);
+  } else {
+    mark_border(grid, rules);
+    // The pristine planes are complete even if the optional cache cannot grow.
+    try {
+      border.capture(grid, rules);
+    } catch (const std::bad_alloc&) {
+      border.valid = false;
+    }
+  }
 }
 
 
@@ -665,81 +733,6 @@ struct CellRect {
   r.y0 = span_start((ymin - core.rho) / g - kEps, 0, height - 1);
   r.y1 = span_end((ymax + core.rho) / g + kEps, 0, height - 1);
   return r;
-}
-
-/// A worker's private planes for the band of destination rows it owns.  Four
-/// bytes per cell of one band instead of a copy of the whole board, and the bands
-/// of different workers are disjoint, so nothing is ever folded twice.
-struct BandBuffer {
-  int width = 0;
-  int capacity = 0;  ///< rows the vectors can hold
-  int y0 = 0;        ///< first destination row currently held
-  int rows = 0;      ///< rows currently held, <= capacity
-  int layers = 2;    ///< copper layers (must match the grid being folded into)
-  std::vector<std::uint32_t> cell;  ///< packed occ/fixed lanes (hist stays 0)
-  std::vector<std::uint8_t> via;
-
-  void allocate(int band_width, int max_rows, int copper_layers) {
-    width = band_width;
-    capacity = max_rows;
-    layers = copper_layers;
-    const auto cells =
-        static_cast<std::size_t>(band_width) * static_cast<std::size_t>(max_rows);
-    const auto plane = static_cast<std::size_t>(layers) * cells;
-    cell.assign(plane, pack_cell(kOccFree, 0, 0));
-    via.assign(cells, kViaOk);
-  }
-
-  /// Start a band: everything free, nothing fixed, a via may sit everywhere.
-  void begin(int band_y0, int band_rows) {
-    y0 = band_y0;
-    rows = band_rows;
-    const std::size_t cells = static_cast<std::size_t>(width) * static_cast<std::size_t>(rows);
-    std::fill(cell.begin(), cell.begin() + static_cast<std::ptrdiff_t>(layers * cells),
-              pack_cell(kOccFree, 0, 0));
-    std::memset(via.data(), kViaOk, cells);
-  }
-
-  [[nodiscard]] Window window() {
-    Window w;
-    w.cell = cell.data();
-    w.via = via.data();
-    w.stride = width;
-    w.plane = width * rows;
-    w.layers = layers;
-    w.x0 = 0;
-    w.x1 = width - 1;
-    w.y0 = y0;
-    w.y1 = y0 + rows - 1;
-    return w;
-  }
-};
-
-/// Fold one band's private planes into the grid rows it owns.  Only the two
-/// lanes the band paints are folded; the grid's history is kept as it is.
-void fold_band(Grid& grid, const BandBuffer& band) {
-  const int w = grid.W;
-  const int n = grid.N;
-  const int src_plane = band.width * band.rows;
-  for (int row = 0; row < band.rows; ++row) {
-    const int iy = band.y0 + row;
-    const int src = row * band.width;
-    for (int layer = 0; layer < grid.L; ++layer) {
-      const int dst = layer * n + iy * w;
-      std::uint32_t* d = grid.cells.data() + dst;
-      const std::uint32_t* s = band.cell.data() + layer * src_plane + src;
-      for (int x = 0; x < w; ++x) {
-        const std::uint32_t c = d[x];
-        const std::uint8_t occ = fold_occ(cell_word_occ(c), cell_word_occ(s[x]));
-        const std::uint8_t fix =
-            static_cast<std::uint8_t>(cell_word_fixed(c) | cell_word_fixed(s[x]));
-        d[x] = pack_cell(occ, fix, cell_word_hist(c));
-      }
-    }
-    std::uint8_t* d_via = grid.via_ok.data() + iy * w;
-    const std::uint8_t* s_via = band.via.data() + src;
-    for (int x = 0; x < w; ++x) d_via[x] = static_cast<std::uint8_t>(d_via[x] & s_via[x]);
-  }
 }
 
 /// Paint the two "a via fits next to a pad/hole" planes for one item.
@@ -993,12 +986,9 @@ void build(Grid& grid, std::span<const Item> items, const Rules& rules) {
 
   unsigned hardware = std::thread::hardware_concurrency();
   if (hardware == 0) hardware = 1;
-  // The work is split by destination rows, not by item: every worker owns a
-  // band of rows and its own planes for that band, so two workers never touch
-  // the same cell and no barrier is needed between marking and folding.  Bands
-  // are taken from a counter, so a dense patch of copper does not land on one
-  // worker.  kMinBandRows keeps the per-band overhead (clearing the buffer)
-  // below the work it saves.
+  // Each worker paints directly into its disjoint destination rows. All spans
+  // are clipped to that band. Borders and history stay in place, and each
+  // worker visits items in the serial paint order.
   constexpr int kMinBandRows = 8;
   const int bands = std::min(std::min(grid.H, static_cast<int>(hardware) * 4),
                              std::max(1, grid.H / kMinBandRows));
@@ -1015,7 +1005,6 @@ void build(Grid& grid, std::span<const Item> items, const Rules& rules) {
     return;
   }
 
-  const int tallest = (grid.H + bands - 1) / bands;
   auto band_first = [&](int b) {
     return static_cast<int>(static_cast<long long>(grid.H) * b / bands);
   };
@@ -1032,8 +1021,6 @@ void build(Grid& grid, std::span<const Item> items, const Rules& rules) {
 
   std::atomic<int> next_band{0};
   auto mark_bands = [&](int) {
-    BandBuffer band;
-    band.allocate(grid.W, tallest, grid.L);
     for (;;) {
       const int b = next_band.fetch_add(1, std::memory_order_relaxed);
       if (b >= bands) break;
@@ -1041,15 +1028,24 @@ void build(Grid& grid, std::span<const Item> items, const Rules& rules) {
       if (rows <= 0) continue;
       const int y0 = band_first(b);
       const int y1 = y0 + rows - 1;
-      band.begin(y0, rows);
-      Window w = band.window();
+      // The scan clips to disjoint row bands. Start each layer at the first
+      // row owned by this worker, retaining global layer stride and history.
+      Window w;
       w.grid = &grid;
+      w.cell = grid.cells.data() + y0 * grid.W;
+      w.via = grid.via_ok.data() + y0 * grid.W;
+      w.stride = grid.W;
+      w.plane = grid.N;
+      w.layers = grid.L;
+      w.x0 = 0;
+      w.x1 = grid.W - 1;
+      w.y0 = y0;
+      w.y1 = y1;
       for (int i = 0; i < count; ++i) {
         const CellRect& box = bounds[static_cast<std::size_t>(i)];
         if (box.empty() || box.y1 < y0 || box.y0 > y1) continue;
         mark_item(w, items[static_cast<std::size_t>(i)], rules, g);
       }
-      fold_band(grid, band);
     }
   };
   run_parallel(workers, mark_bands);

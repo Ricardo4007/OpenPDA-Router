@@ -1317,3 +1317,153 @@ class count that changed was inherited PTH `shorting_items`, 60 vs 52.
 
 Verdict: retain the prototype on the exploration branch with its separate
 binary and frozen profile. Tenfold end-to-end speedup remains open.
+
+## Tenfold exploration, second round (2026-11-27)
+
+The incremental control is `87ce864`, mixed-PGO binary `40BCB0B6…`. The
+original tenfold target continues to use release `F4531B7D…`. Both controls
+use the same two pinned inputs, routing options, and four phase hashes.
+The branch continues to preserve all non-timing router report fields.
+
+### Screens against the first research build
+
+| Candidate | Paired four-phase speedup | Measurement |
+|---|---:|---|
+| Predecessor dominance, specialized directions | 1.117× | Two rounds. Skip neighbours already offered at equal or lower cost by the predecessor. |
+| Dynamic mask for the same proof | 1.092× | Two rounds. Same insertion order. |
+| Dominance plus a distance lower bound | 1.120× | Two rounds. Reject a dominated tentative distance before reading the destination fee. |
+| Prepare a 128×8 tile with a one-cell halo | 1.006× | Two rounds. With the dynamic dominance mask, 1.068×. |
+| Copper/pour contact graph for prune trials | 1.015× | Two rounds. Hades GND prune fell from 0.296/0.289 to 0.169/0.170 s. |
+| Contact graph plus sorted bounding-box sweep | 1.013× | Two rounds in a second panel. Hades GND prune took 0.143/0.142 s. |
+| Fused source collection and target exclusion | 1.036× | Two rounds. Preserve original traceback order and reproduce the sorted field-source list. |
+| Reuse exact border runs and paint disjoint row bands directly | 1.011× | Two rounds. Hades GND improved 1.047×. |
+| Combined lower bound, dominance, sweep graph, source and raster | 1.210× | Two rounds with the original research profile. |
+| Target-side run count for proven exhausted final stitch | 1.178× | Two rounds; board digests and even field/settled counts matched. |
+
+The Hades GND diagnostic attributed 294 ms to constructing 109 inline
+source sets and another 133 ms to source exclusion over 20.3 million targets.
+Ordering clusters by nearest bounding box took only 4.6 ms. Diagnostics ran
+separately from the timed screens. The retained prune implementation uses
+the bounded contact graph. The optional sweep's extra neighbour lists
+bought approximately 0.03 s of Hades GND prune in the initial screens.
+
+### Exact block transfer with changed boundary prices
+
+Three prototypes applied a min-plus transfer on open 8×8 blocks. The first
+relaxed a planar block analytically using octile distance. The second grouped
+all eligible layers and propagated through actual permitted via sites. The
+third cached a relative transfer row keyed by the full local via-site mask
+and incoming coordinate, so a different incoming price could reuse the row.
+Each reconstructed the exact tentative shell beyond the early-stop distance.
+All three matched the four stable output boards and counters, and the full
+distance planes on 144 large synthetic fields apiece.
+
+The planar prototype measured 0.925× in one screening round. In two-round
+screens the multilayer version reached 0.909× and sparse row reuse 0.955×.
+Independent instrumentation found 55,824 hits in 123,340 partial-via row
+lookups. Only 63,349 of 951,412 macro activations (6.66%) qualified for a
+sparse update, and 107.17 million scalar pops remained after handoff. Those
+are actual transfer events. They are distinct from the earlier hindsight
+tile-output oracle. The measured versions remain isolated experiments.
+Raw board runs are under `build/tenfold-round2-1795749329676`. The operator differentials
+and trace summaries are in `build/tenfold-next-tiles`.
+
+### What the retained implementation proves
+
+In the prepared-row solver, each successful step tags its queue entry
+with the arrival direction. An adjacent cell shared with the predecessor
+already has a path costing at most 14 plus its own entry fee. The two-step
+path through the current cell costs at least 20 plus the same fee. The
+comparison is valid for the uniform planar movement rules handled by that
+loop. A through via already offers every legal layer at the same position,
+so another immediate via cannot improve the price, including a zero-price
+via. Untagged entries at handoff offer every usual move. The remaining
+relaxations keep their original insertion order. An independent differential
+covered 248 fields and 5,526,740 complete distance values, both before and
+after early stopping.
+
+Prune maintains a bounded copper/pour incidence graph per net and scan
+round. A removal changes one node, and a trim recalculates its incident
+contacts. It projects the changed component when the saved partition is
+current and a trim cannot join a different component. A dense graph or
+an inconclusive local check uses the whole-net path. Both connectivity
+signatures remain part of the gate. A dense-contact regression forces the
+graph budget to be exceeded. Source preparation retains the original
+traceback enumeration and generates the sorted unique field inputs once.
+Raster workers paint disjoint destination rows in item order and replay
+border runs only for the same grid geometry and rules.
+
+For eligible whole-board final stitches, a bounded source proof first
+establishes disjointness. A target-side breadth-first traversal then counts
+the actual reachable cells in 16-cell horizontal fragments. Each shell
+adds at most sixteen physical edges to a witness path. The maximum legal
+edge price gives a conservative bound on that path's cost. If it can reach
+the infinity sentinel, or a rule is unsupported, the weighted field runs.
+This optimization is confined to a caller which consumes only the failure
+verdict and the field-work count. The explicit `--stitch-source-proof`
+mode retains its earlier skip semantics. In 256 additional synthetic
+weighted fields, 218 certificates counted 659,338 cells exactly, and 38
+cases deferred. Each successful count matched both the full weighted
+distance plane's finite cells and the original settled count.
+
+### Second-round quality and reproducibility
+
+Clang 23.1.5 `/O2 /arch:AVX2 /MT -flto`, trained anew with `-TrainMixed`.
+The training build and frozen-profile rebuild both produced
+`CFB44496F8A9A4ADF2AC6942D985538DEFB12CD269DC2621F3B906FEFBC48C01`
+from native source hash `301C9F5A541B844E1D6E3A79310E21951085DF7CFE6520876EC950DCC9394DE2`.
+Frozen profile SHA-256:
+`B72445347BCB07FCF8B0914FC09FD6EB093AFC0126B157878C9076A58B361BDC`.
+Both LTO and diagnostic native suites passed, including GPU parity and the
+new exhausted-field and dense-prune cases. The updated 197-check raster
+suite also passed under both profiles. All four N32 functional replays
+reproduced 119 archived board files (48 / 32 / 26 / 13).
+
+KiCad DRC on the fixed four phase outputs retained the same class sets,
+non-shorting class counts, and 21 / 4 / 49 / 11 unconnected items. The two
+independently pre-refilled full Hades pipelines ended with 7 unconnected
+items. Final violation totals were 250 (first research build) and 290
+(second). The entire difference was inherited PTH-pad `shorting_items`,
+48 vs 88. On the *same* pre-refilled input (`2DA6BDE5…`), both binaries
+produced identical signals (`C0DFCE29…`) and GND (`DA59BE13…`) boards and
+non-timing reports. See `quality/summary.json`, `full-r{1,2}/hades/final_drc.json`
+and `same-refill/summary.json` under `build/tenfold-round2-1795749329676`.
+
+### Final interleaved benchmark
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate previous build/openpda-route-tenfold-r1.exe `
+  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round2-replay
+```
+
+| Phase | Release median s | Round 1 median s | Round 2 median s | Speedup vs round 1 | Speedup vs release |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.513 | 0.395 | 0.316 | 1.237× | 1.627× |
+| STM32 GND | 0.774 | 0.566 | 0.463 | 1.219× | 1.661× |
+| Hades signals | 8.523 | 6.337 | 3.531 | 1.847× | 2.424× |
+| Hades GND | 7.742 | 6.073 | 4.185 | 1.429× | 1.824× |
+
+In the same measurement window, the medians of the four-phase sums were
+17.681 / 13.541 / 8.479 s for release / round 1 / round 2. The primary
+metric is the median of the six paired total ratios. Round 2 achieved
+**1.569× over round 1** and **1.993× over the release**. The six release
+ratios were 2.010, 2.207, 2.032, 1.973, 1.862 and 1.976. All 24 phase
+pairs improved over release and 23/24 over round 1. Including process
+startup and I/O gave 1.976× over release. Two matched `-SkipPgo` rounds
+compared `21531ECF…` to `F35B6BFF…` and gave 1.476× over round 1.
+All phase boards and non-timing reports matched in both tiers. A separate
+four-phase run of the explicit `--stitch-source-proof` option also matched
+round 1 in every board digest and non-timing report field.
+
+Hades signals stitch went from 1.901 to 0.126 s versus round 1. Hades GND
+prune went from 0.709 to 0.347 s. The peak working sets for round 2 were
+142.82 / 37.24 / 222.56 / 134.29 MiB, compared with 136.97 / 38.62 /
+224.82 / 132.20 MiB for round 1. These were separate working-set samples.
+In the six timed rounds, Hades GND alone still spent at least a median 1.012 s
+outside field compute. The tenfold target for all four phases was 1.768 s.
+
+Retain round 2 on the research branch with its own binary and the new frozen
+profile. The production pipeline continues to use `F4531B7D…`. Per-round
+timings are in `final-ab/samples.jsonl`, the default counter and DRC audit in
+`quality/summary.json`, and the cross-baseline analysis in `results.json`.

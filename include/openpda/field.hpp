@@ -16,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -113,6 +114,12 @@ struct FieldStats {
 /// True only if a bounded source-side walk exhausts a component disjoint
 /// from every target. A false result requires the ordinary field search.
 [[nodiscard]] bool source_component_excludes_targets(
+    const FieldSpec& spec, std::span<const std::int32_t> targets);
+
+/// For a final repair that consumes only the failure verdict and field-work
+/// count. Returns the exact number of finite target-reachable cells when
+/// sources are disjoint and every counted cell has a finite-cost witness.
+[[nodiscard]] std::optional<std::uint64_t> count_unreachable_repair_field(
     const FieldSpec& spec, std::span<const std::int32_t> targets);
 
 /// Fills `dist` (L*N entries) with the exact cost from the nearest target, and

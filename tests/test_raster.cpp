@@ -594,6 +594,25 @@ void test_polygon_border() {
   build(grid, std::span<const Item>(&far, 1), rules);
   CHECK(grid.cell_occ(idx_notch) == kOccConflict);
   CHECK(grid.cell_occ(idx_low) == kOccFree);
+
+  // make_grid paints the outline directly. Rebuilding the same-sized grid
+  // must replay the same planes after either an outline or a rule change.
+  const auto compare_border = [&] {
+    auto reference = make_grid(mm(10), mm(10), rules.grid, rules, 2, &grid.outline);
+    grid.set_cell_hist(idx_notch, 42);
+    reference.set_cell_hist(idx_notch, 42);
+    build(grid, {}, rules);
+    CHECK(grid.cells == reference.cells);
+    CHECK(grid.via_ok == reference.via_ok);
+  };
+  compare_border();
+  rules.track_width = mm(0.7);
+  compare_border();
+  rules.via_diameter = mm(1.2);
+  compare_border();
+  grid.outline.front()[3].x = mm(6);
+  compare_border();
+  compare_border();
 }
 
 /// C6: `build` copies a cached pad/hole base and paints only non-pad guards.

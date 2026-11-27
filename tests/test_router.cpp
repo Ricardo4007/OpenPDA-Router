@@ -385,6 +385,54 @@ void test_stitch_source_proof() {
   check(!source_component_excludes_targets(spec, targets), "diagonal exit defers to the ordinary field");
 }
 
+void test_unreachable_repair_count() {
+  Grid g = make_grid(8 * NM_PER_MM, 6 * NM_PER_MM, 100'000, Rules{}, 4);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  for (int l = 0; l < g.L; ++l) {
+    for (int y = 2; y <= 4; ++y)
+      for (int x = 2; x <= 4; ++x)
+        if (x != 3 || y != 3) g.set_cell_occ(g.idx(l, x, y), kOccConflict);
+    for (int y = 0; y < g.H; ++y) {
+      // Multiple disjoint horizontal runs, including a cut on a word boundary.
+      for (int x : {9, 15, 24, 30}) {
+        const int pos = g.idx(l, x, y);
+        g.set_cell_occ(pos, 2);
+        g.set_cell_hist(pos, 61'000);
+        if ((l + y) % 4) g.set_cell_fixed(pos, 1);
+      }
+    }
+  }
+  FieldSpec sp;
+  sp.grid = &g;
+  sp.net = 1;
+  sp.permissive_via = true;
+  sp.rip_pen = 20'000;
+  const std::array<int, 2> sources{g.idx(0, 3, 3), g.idx(2, 3, 3)};
+  const std::array<int, 4> targets{g.idx(0, 16, 25), g.idx(0, 16, 25), g.idx(3, 62, 8), -1};
+  sp.sources = sources;
+  std::vector<std::uint32_t> dist(g.cells.size());
+  for (bool rip : {false, true}) {
+    for (auto via_cost : {0u, 150u}) {
+      sp.allow_rip = rip;
+      sp.via_cost = via_cost;
+      FieldStats stats;
+      compute_field(sp, targets, dist.data(), false, &stats);
+      const auto count = count_unreachable_repair_field(sp, targets);
+      const auto finite = std::ranges::count_if(dist, [](auto value) { return value != kDistInf; });
+      check(count && *count == stats.relaxations && *count == static_cast<std::uint64_t>(finite)
+            && !stats.early_stopped, "run flood counts exactly the finite weighted repair field");
+    }
+  }
+  sp.rip_pen = UINT32_MAX;
+  check(!count_unreachable_repair_field(sp, targets), "unproven finite path costs defer to Dijkstra");
+  sp.rip_pen = 0;
+  check(!count_unreachable_repair_field(sp, sources), "reachable source defers to weighted repair");
+  sp.layer_dirs[0] = 1;
+  check(!count_unreachable_repair_field(sp, targets), "directed repair defers to weighted search");
+}
+
 void test_field_early_stop_matches_full() {
   // Same wall/gap fixture: an early-stopped field must agree with the full one
   // on every cell that can matter to the trace-back, and on the chosen source.
@@ -990,6 +1038,7 @@ void test_large_field_handoff() {
     for (bool allow_rip : {true, false}) {
       spec.allow_rip = allow_rip;
       spec.allow = nullptr;
+      spec.via_cost = allow_rip ? kCostVia : 0;
       FieldStats hot, general;
       compute_field(spec, targets, actual.data(), false, &hot);
       spec.allow = all_cells.data();
@@ -1141,6 +1190,27 @@ std::vector<std::uint32_t> three_plane_dijkstra(
   }
   return dist;
 }
+
+void test_prune_dense_contact_graph() {
+  // These coincident rails have a quadratic number of geometry contacts.
+  // The inline via has only front-layer contacts and can be removed without
+  // interrupting either terminal's connection to the other.
+  constexpr nm mm = NM_PER_MM;
+  Board b = make_board({smd(1, 2 * mm, 5 * mm), smd(1, 12 * mm, 5 * mm),
+                        via(1, 7 * mm, 5 * mm)});
+  for (int i = 0; i < 96; ++i)
+    b.items.push_back(track(1, 0, 2 * mm, 5 * mm, 12 * mm, 5 * mm));
+  auto opt = options(0);
+  opt.stitch = false;
+  opt.prune = true;
+  const auto stats = route(b, Rules{}, opt);
+  check(stats.pruned == 1 && stats.open_before == 0 && stats.open_after == 0 &&
+        b.items.size() == 98 &&
+        std::ranges::none_of(b.items, [](const Item& it) { return it.kind == Kind::Via; }),
+        "dense prune preserves duplicate rail connectivity and drops the idle via");
+}
+
+
 
 void test_packed_field_matches_three_plane() {
   // A fixture with everything the packing touches: pads (fixed), foreign soft
@@ -1359,6 +1429,7 @@ int main() {
   test_field_matches_dijkstra();
   test_field_early_stop_matches_full();
   test_stitch_source_proof();
+  test_unreachable_repair_count();
   test_field_heap_reuse_is_transparent();
   test_large_field_handoff();
   test_packed_field_matches_three_plane();
@@ -1373,6 +1444,7 @@ int main() {
   test_prune_keeps_via_plane_path();
   test_prune_removes_isolated_island();
   test_prune_keeps_mid_track_plane();
+  test_prune_dense_contact_graph();
   test_first_nets_order();
   test_net_layers_fanout();
   test_stage_accounting();

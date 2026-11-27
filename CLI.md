@@ -88,6 +88,14 @@ use.
 | `--no-stitch` | off | skip the final free-bridge pass |
 | `--stitch-source-proof` | off | check the source component before a final stitch repair. A component exhausted within 4,096 cells and disjoint from every target can skip the weighted field. An inconclusive check runs the ordinary field. Field counters measure the searches actually executed. |
 
+On the tenfold research branch, the default CPU final-stitch path can also
+certify an unreachable source and enumerate the complete target-reachable
+set in horizontal runs. A bound on the cost of a witness path guarantees
+every counted cell would have a finite weighted distance. Such a solve adds
+one field and its actual reached-cell count to the report. An inconclusive
+certificate uses the ordinary weighted field. The explicit
+`--stitch-source-proof` option can return immediately after the source proof.
+
 Cost units: 10 = one straight grid step (0.05 mm at the default grid), so
 `--via-cost 150` is worth 0.75 mm of detour and `--rip-pen 600` is worth 3 mm.
 The 600 default is measured: at 60 the reference board left dangling stubs that
