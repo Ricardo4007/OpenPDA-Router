@@ -528,8 +528,7 @@ std::vector<Cluster> clusters_of(const ItemIndex& index, std::uint32_t net) {
   return order;
 }
 
-void cells_of_item(const Grid& g, const Item& item, std::vector<std::int32_t>& out,
-                   bool clear_first) {  if (clear_first) out.clear();
+static void scan_item_cells(const Grid& g, const Item& item, std::vector<std::int32_t>& out) {
   const Rect b = geom::bbox(item);
   const int x0 = static_cast<int>(std::clamp<std::int64_t>(b.x0 / g.cell, 0, g.W - 1));
   const int x1 = static_cast<int>(std::clamp<std::int64_t>(b.x1 / g.cell, 0, g.W - 1));
@@ -552,6 +551,80 @@ void cells_of_item(const Grid& g, const Item& item, std::vector<std::int32_t>& o
           out.push_back(idx);
         }
   }
+}
+
+// Pads and vias recur in independently rebuilt connectivity indexes. Cache
+// only runs actually emitted by the geometry predicate, in its scan order.
+// Their offsets in the XY plane are independent of the requested layer mask.
+void cells_of_item(const Grid& g, const Item& item, std::vector<std::int32_t>& out,
+                   bool clear_first) {
+  if (clear_first) out.clear();
+  if (item.kind == Kind::Segment) {
+    scan_item_cells(g, item, out);
+    return;
+  }
+  const unsigned layers = item.layer_mask & ((1u << g.L) - 1);
+  if (!layers) return;
+
+  struct Run { int first, length; };
+  struct Footprint {
+    Item item;
+    int width = 0, height = 0;
+    nm pitch = 0;
+    std::size_t count = 0;
+    std::vector<Run> runs;
+  };
+  static thread_local std::array<Footprint, 512> cache;
+  // Position selects a slot. Independently compare all inputs to the
+  // bounding box and signed distance before reusing its cell offsets.
+  auto hash = static_cast<std::uint64_t>(item.a.x) * 0x9e3779b185ebca87ULL +
+              static_cast<std::uint64_t>(item.a.y) * 0xc2b2ae3d27d4eb4fULL;
+  hash ^= hash >> 31;
+  auto& footprint = cache[(hash * 0x9e3779b185ebca87ULL) >> 55];
+  const auto& old = footprint.item;
+  if (footprint.pitch == g.cell && footprint.width == g.W && footprint.height == g.H &&
+      old.kind == item.kind && old.a == item.a && old.b == item.b &&
+      old.hx == item.hx && old.hy == item.hy && old.radius == item.radius &&
+      old.ca == item.ca && old.sa == item.sa && old.npth == item.npth &&
+      old.drill == item.drill && old.drill_y == item.drill_y && old.drill_offset == item.drill_offset) {
+    const auto begin = out.size();
+    out.resize(begin + footprint.count * std::popcount(layers));
+    auto dest = out.begin() + static_cast<std::ptrdiff_t>(begin);
+    for (int layer = 0; layer < g.L; ++layer) {
+      if (!item.on_layer(layer)) continue;
+      for (const auto run : footprint.runs) {
+        std::iota(dest, dest + run.length, layer * g.N + run.first);
+        dest += run.length;
+      }
+    }
+    return;
+  }
+
+  const auto begin = out.size();
+  scan_item_cells(g, item, out);
+  const auto count = (out.size() - begin) / std::popcount(layers);
+  if (count > 32'768) return;
+  const int layer_offset = std::countr_zero(layers) * g.N;
+  footprint.pitch = 0;
+  footprint.runs.clear();
+  try {
+    for (std::size_t i = begin; i < begin + count; ++i) {
+      const int xy = out[i] - layer_offset;
+      if (!footprint.runs.empty() && footprint.runs.back().first + footprint.runs.back().length == xy) {
+        ++footprint.runs.back().length;
+      } else {
+        if (footprint.runs.size() == 256) return;
+        footprint.runs.push_back({xy, 1});
+      }
+    }
+  } catch (const std::bad_alloc&) {
+    return;  // The ordinary scan already produced the output.
+  }
+  footprint.item = item;
+  footprint.width = g.W;
+  footprint.height = g.H;
+  footprint.count = count;
+  footprint.pitch = g.cell;
 }
 
 /// `cells_of_item`, served from the item index cache when the span is the exact
@@ -2110,7 +2183,7 @@ bool cells_cache_self_check() {
     std::vector<std::int32_t> direct;
     for (std::uint32_t i = 0; i < list.size(); ++i) {
       direct.clear();
-      cells_of_item(grid, list[i], direct, true);
+      scan_item_cells(grid, list[i], direct);
       if (idx.cells(grid, i) != direct) return false;
       std::vector<std::int32_t> via_api;
       idx.append_cells(grid, i, via_api);
@@ -2133,7 +2206,25 @@ bool cells_cache_self_check() {
   items[0].b.x += 3'000'000;
   items[0].b.y += 1'000'000;
   idx.build(items, 2 * NM_PER_MM);
-  return same_as_direct(idx, items);
+  if (!same_as_direct(idx, items)) return false;
+
+  // Reuse a footprint at the same coordinate with a different layer mask,
+  // then exercise a collision in its slot and a change of grid pitch.
+  auto compare_footprint = [](const Grid& g, const Item& shape) {
+    std::vector<std::int32_t> actual{-12}, expected{-12};
+    cells_of_item(g, shape, actual, false);
+    scan_item_cells(g, shape, expected);
+    return actual == expected;
+  };
+  auto pad_shape = self_pad(1, 5 * NM_PER_MM, 7 * NM_PER_MM, 600'000, 450'000);
+  auto finer = make_grid(12 * NM_PER_MM, 10 * NM_PER_MM, grid.cell / 2, rules, 4);
+  if (!compare_footprint(finer, pad_shape)) return false;
+  pad_shape.layer_mask = 0b1110;
+  if (!compare_footprint(finer, pad_shape)) return false;
+  pad_shape.ca = 0.8;
+  pad_shape.sa = 0.6;
+  pad_shape.hx += 700'000;
+  return compare_footprint(finer, pad_shape) && compare_footprint(grid, pad_shape);
 }
 
 }  // namespace detail

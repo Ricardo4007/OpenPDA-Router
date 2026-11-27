@@ -40,6 +40,13 @@ rechecks the original seal and keeps numeric distances for successful
 traceback. Other trials cover equal-key queue draining, prefetch, row
 preparation, zero-distance seeds, and parallel layer bands. [Third-round data](PERF_TUNING_LOG.md#tenfold-exploration-third-round-2026-11-27)
 
+Round four keeps the first through-via offer at each coordinate and caches
+the scanline runs of recurring pad and via geometries. The follow-up
+implemented cross-field distance repair on both GND phases. Its remaining
+costs include finding invalid labels, scanning the effective graph, and
+reproducing tentative labels just beyond the early-stop distance. The
+measured breakdown is in the [fourth-round log](PERF_TUNING_LOG.md#tenfold-exploration-fourth-round-2026-11-27).
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

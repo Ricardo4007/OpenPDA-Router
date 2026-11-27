@@ -41,6 +41,11 @@ window certificates with the numeric field, including outside and blocked
 targets. A large initial zero-distance group checks every tentative distance
 for via costs 0, 1, 255 and 256.
 
+Fourth-round tests compare the first-via-offer optimization against the
+general field on four layers with foreign history fees and equal-price
+seeds. The cell-cache self-check also changes layer masks, pad geometry
+and grid pitch while comparing every emitted cell with the direct scan.
+
 ## Suites
 
 | file | covers |

@@ -819,12 +819,25 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
       case Arrival::east:      planar.template operator()<1, 0>(); break;
       default:                 planar.template operator()<0, 0>(); break;
     }
-    // A through via already offered every allowed layer at this coordinate.
-    // A second via cannot improve any price, even if both via costs are zero.
-    if (arrival != Arrival::via && (flags & kViaAllowed)) {
-      for (int other = 0; other < Layers; ++other)
-        if (other != layer)
-          relax(other * cells_per_layer + column_cell, spec.via_cost, Arrival::via);
+    // The first settled layer at this coordinate has the lowest price. It
+    // offers all other layers the same via cost plus their own entry fee.
+    // A later layer cannot improve any of those offers or the first cell.
+    if (flags & kViaAllowed) {
+      for (int other = 0; other < Layers; ++other) {
+        if (other == layer) continue;
+        const int next = other * cells_per_layer + column_cell;
+        const auto destination = entries[next];
+        entries[next] = destination & ~kViaAllowed;
+        // An arrival by via already received the complete offer, including
+        // when its predecessor was expanded before the prepared-row handoff.
+        if (arrival == Arrival::via) continue;
+        const auto fee = destination & kEntryMask;
+        const auto candidate = static_cast<std::uint64_t>(distance) + spec.via_cost + fee;
+        if (fee != kEntryMask && candidate < dist[next]) {
+          dist[next] = static_cast<std::uint32_t>(candidate);
+          heap.push(dist[next], next | (static_cast<int>(Arrival::via) << kCellIdBits));
+        }
+      }
     }
   };
   if (spec.allow_via && spec.via_cost == 0) {

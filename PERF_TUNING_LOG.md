@@ -1607,3 +1607,179 @@ python bench/compare_phases.py --baseline build/openpda-route.exe `
   --candidate previous build/openpda-route-tenfold-r2.exe `
   --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round3-replay
 ```
+
+## Tenfold exploration, fourth round (2026-11-27)
+
+The incremental control is `eff77a5` (`BCC3126A…`, mixed profile
+`B5B8683D…`). The original release is `F4531B7D…`. All cold-process
+screens used the two pinned boards and verified all four output digests
+and non-timing report fields. The table gives median paired total speedup
+against round 3. Initial two-round screens used the frozen third-round
+profile, so code-layout effects can be substantial.
+
+| Candidate family | Four-phase results | Finding |
+|---|---:|---|
+| Prebound queue destinations for straight, diagonal and via prices | 0.879×; with reserve 1.015× | Reserving capacity gave inconsistent rounds. |
+| 1,024-key near page | 0.993× | A larger page did not improve the aggregate. |
+| Group queue entries by arrival / spatial region at insertion | 0.965× / 0.790× | Splitting the stacks made insertion more expensive. |
+| Defer costly heap entries, rebuild the frontier if the cutoff is crossed | 0.849–0.931× | Tried cutoffs of 512, 1,024, 4,096 and a rip-price-based cutoff. Tentative labels and counters matched. |
+| Store a 24-bit tentative label alongside the prepared entry | 0.905–0.913× | Tested deferred writeback and write-through, preserving large prices in the original plane. |
+| Build the first positive frontier from seed bit masks / contiguous seed runs | 0.899× / 0.935× | The regular zero-distance group was faster despite the exact reduction in individual edge proposals. |
+| Cache one large target cluster, preserving order | 0.955× | Only six Hades GND calls met the large-cluster criterion. |
+| Cache a whole net's seed union | 1.005–1.020× | There were 110 usable append-prefix hits in 116 Hades GND calls, but materializing the unfiltered union copied 38.28 million cells. Direct bitmap difference gave 0.995× in a four-round panel. |
+| Cache pad/via scanline spans / all shapes | 1.067× / 1.060× | The pad/via version reduced Hades GND geometry work and was selected for retraining. |
+| Suppress repeated through-via offers at the same coordinate | 1.094× | Splitting the destination word into entry fee and via flag in one load performed best in the initial screen. |
+
+The analytic geometry, layer replication, neighbourhood permission masks,
+open-region specializations and prefetch variants also passed the board
+checks. None established a consistent whole-board advantage over the
+selected mechanisms. Supplementing the existing profile with another
+instrumented four-phase workload, using the normal batch sizes and Hades
+net order, reproduced all four board digests during training. On identical
+round-3 source the augmented profile measured 0.981× in four rounds.
+
+### Why the retained changes preserve the search
+
+All legal through-via edges at an XY coordinate have the same base price.
+Their entering penalties depend on the destination layer. The first
+settled layer therefore already offered the lowest possible price to each
+other layer. Later layers cannot improve those offers, or the original
+cell's settled price. The prepared loop clears its private outgoing-via
+flags at the other layers. The grid used by other workers and by traceback
+retains the original via permissions. A source prefetched before handoff,
+equal-cost arrivals and zero-price vias obey the same argument.
+
+A diagnostic which still executed the later offers observed 48,705,783
+redundant layer-edge checks in Hades signals and 46,869,738 in Hades GND.
+None improved a label. The retained field matched the previous complete
+distance planes and early-stop counters over 88 synthetic fields, including
+2,706,348 checked cell values (digest `C4A43B67…`).
+
+The footprint cache records consecutive cell-index runs emitted by the
+existing point-distance scan. A hit requires the same absolute geometry,
+grid dimensions and pitch. Offsets are replayed only on the layers requested
+by the current item. Hades GND had 3,165 hits out of 5,583 pad/via requests,
+avoiding 15,686,197 point-distance evaluations and emitting 6,856,566
+cell indices from spans. Direct indexing and limits on runs and cells
+bound the per-worker table. These counts are work measurements; speed
+comes from the separate paired executable comparison.
+
+Local artifacts and scripts for this round are under `build/tenfold-round4-1795782767037`.
+
+### Fourth-round quality and timing
+
+The combined candidate `A261A5DF…` was trained on N32, STM32 and Hades
+with `-TrainMixed`. Rebuilding with the frozen `7169E4CF…` profile produced
+the same executable. Both the LTO and diagnostic native suites passed,
+including GPU field parity. The four N32 functional suites reproduced all
+48 / 32 / 26 / 13 archived output boards from round 3.
+
+| Fixed phase | Release median s | Round 3 median s | Combined median s | Paired speedup vs release | Paired speedup vs round 3 |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.550 | 0.306 | 0.288 | 1.915× | 1.033× |
+| STM32 GND | 0.785 | 0.415 | 0.430 | 1.844× | 0.996× |
+| Hades signals | 9.175 | 2.636 | 2.606 | 3.410× | 1.015× |
+| Hades GND | 9.907 | 3.900 | 4.149 | 2.362× | 0.988× |
+
+In the six interleaved rounds the median four-phase sums were 20.497,
+7.234 and 7.314 s respectively. Taking the ratio of sums within each
+round gave **2.609× over the release** (range 2.322–3.247×) and **1.002×
+over round 3** (range 0.937–1.117×). One experimental compile overlapped
+part of this panel. A separate four-round comparison of just the combined
+candidate and round 3 gave 1.037×, with the candidate faster in all four
+rounds. Matched builds without PGO gave 1.092× in two rounds.
+The tenfold target for the release panel was 2.050 s.
+
+All four fixed outputs matched the manifest SHA-256 and every non-timing
+report field. KiCad found 21 / 4 / 49 / 11 unconnected items and the
+same DRC classes. The count of inherited Hades PTH-pad shorts varied
+even on byte-identical boards. The combined candidate's fixed-phase
+peak working sets were 142.53 / 37.18 / 224.22 / 134.14 MiB.
+The published executable also reproduced the four board hashes and the
+round-3 counters when both routers used `--stitch-source-proof`.
+
+The two independently refilled Hades pipelines both finished with seven
+unconnected items. Round 3 and the combined candidate had 275 and 259
+violations, respectively, including 72 and 56 `shorting_items` between
+existing PTH pads. Every other class count matched. Starting both routers
+from the same refilled input `143F7403…` reproduced identical signals
+and GND boards and non-timing reports. Whole-pipeline times in those two
+single runs were 24.73 and 38.31 s, with router signals/GND times of
+3.15/3.70 and 5.96/11.24 s. The fixed-input interleaved panel above
+is the timing control.
+
+A six-round head-to-head panel (`package-ab`) compared both freshly trained
+packages against the same round-3 control. Via suppression alone measured
+1.036×, and via suppression plus footprint caching measured 1.070×. The
+combined build beat round 3 in all six rounds. Its paired ratio against
+the via-only executable was 1.015×. Retain the combined research build.
+The earlier 1.103× four-round screen in `finalists` used the via-only
+executable.
+
+A final four-round comparison used the published research executable and
+the original release alone (`release-confirm`). Their four-phase totals
+had medians of 8.230 s and 25.087 s respectively. The paired speedups
+were 2.958 / 2.792 / 3.290 / 3.237×, median **3.098×**, or **3.034×**
+including process startup and I/O. In phase order the paired medians
+were 1.680 / 1.801 / 4.465 / 2.610×. The different release timings
+in the two comparison windows account for much of the spread.
+
+Run the three-executable gate from the repository root with a fresh output directory.
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate previous build/openpda-route-tenfold-r3.exe `
+  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round4-replay
+```
+
+### Cross-field distance repair experiment
+
+On 110 Hades GND queries, the full-field comparison in `full-labels`
+counted 77,764,489 settled cells in 32×32 tiles whose complete distance
+planes already matched the previous query, out of 83,506,449 settled
+cells (93.1%). That measurement had access to both answers. A separate
+prototype actually maintained distances from one query to the next using
+only the incoming grid, targets and search policy.
+
+The prototype compares the effective entry fee, via eligibility and seed
+bit at each cell. When a prior price loses its last valid predecessor,
+the change propagates to its dependants. New or reduced prices then run
+through the monotone queue. Positive edge costs prevent circular support
+for a stale price. A final pass reconstructs the exact settled count and
+one-step tentative labels at the new source cutoff. Two other variants
+maintain distances up to a fixed price and run the ordinary solver if
+all sources lie beyond that radius.
+
+| Hades GND implementation | Labels invalidated | Repair queue pops | Queries answered within radius | Screening time |
+|---|---:|---:|---:|---:|
+| Full field | 42,990,480 | 50,150,029 | 113/113 | 10.64 s |
+| Radius 384 | 3,651,655 | 2,700,425 | 60/113 | 9.62 s |
+| Radius 1,024 | 8,878,642 | 7,928,597 | 103/113 | 7.65 s |
+
+These are single-run router times with counters enabled. Cold full solves
+and ordinary fallbacks are excluded from the repair queue-pop counts.
+With radius 1,024, Hades GND spent 1.70 s building the effective graphs,
+2.56 s maintaining cached distances including cold solves, and 2.16 s
+projecting results or executing fallbacks. On STM32 GND, the three
+screening times were 0.871 / 0.812 / 0.877 s. The diagnostic builds,
+sources and per-query counters are under `build/tenfold-r4-incremental`.
+
+Independent validation executed a cold full solve and an ordinary
+early-stopped solve for each of the 39 STM32 and 113 Hades GND queries.
+All three prototypes matched every cached distance in their declared
+range, every returned label including the tentative shell, the stop price,
+the settled count, the final board and the non-timing report.
+
+The best screened radius (1,024) also ran in a separate three-round
+interleaved GND comparison with tracing and verification disabled.
+Median STM32 times were 0.450 s for round 4 and 0.895 s for the prototype.
+Hades took 4.899 s and 7.137 s respectively. Paired speedups were
+0.535× and 0.699×. Disabling distance reuse in the same prototype binary
+also beat enabling it on both boards (enabled speedups 0.523× and 0.767×).
+Retain these measurements as a rejected experiment. The published binary
+uses the ordinary per-query field solver.
+
+Even eliminating both GND phases completely would give a median paired
+upper bound of 7.07× over release at the observed signals times in
+`final-ab`. Hades signals alone took 2.606 s on the combined build
+against a 2.050 s budget for all four phases at 10×.

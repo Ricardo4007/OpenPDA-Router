@@ -1123,6 +1123,38 @@ void test_large_field_handoff() {
   }
 }
 
+void test_first_via_offer() {
+  Grid g = make_grid(12 * NM_PER_MM, 10 * NM_PER_MM, 100'000, Rules{}, 4);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  for (int xy = 0; xy < g.N; xy += 19) {
+    g.set_cell_occ(g.N + xy, 2);
+    g.set_cell_hist(g.N + xy, static_cast<std::uint16_t>(xy % 1024));
+  }
+  const std::array<int, 2> targets{g.idx(0, 8, 8), g.idx(2, 8, 8)};
+  const std::array<int, 1> sources{g.idx(3, 110, 90)};
+  std::vector<std::uint8_t> keep_all(g.cells.size(), 1);
+  std::vector<std::uint32_t> actual(g.cells.size()), expected(g.cells.size());
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.sources = sources;
+  spec.allow_rip = true;
+  spec.rip_pen = 712;
+  for (const auto price : {0u, 1u, 150u, 256u}) {
+    spec.via_cost = price;
+    spec.allow = nullptr;
+    FieldStats a, b;
+    compute_field(spec, targets, actual.data(), false, &a);
+    spec.allow = keep_all.data();  // Same graph through the general scalar loop.
+    compute_field(spec, targets, expected.data(), false, &b);
+    check(a.early_stopped && a.relaxations > 8192 && a.relaxations == b.relaxations &&
+          a.stop_distance == b.stop_distance && actual == expected,
+          "first via offer preserves tentative prices, including layer-specific entry fees");
+  }
+}
+
 void test_field_heap_reuse_is_transparent() {
   // A6: `compute_field_cpu` reuses one `thread_local` radix heap per worker
   // (`clear()` resets the near and far buckets and the last-extracted key).
@@ -1506,6 +1538,7 @@ int main() {
   test_equal_price_frontier();
   test_field_heap_reuse_is_transparent();
   test_large_field_handoff();
+  test_first_via_offer();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();
   test_field_sealed_window();

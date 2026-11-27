@@ -11,16 +11,16 @@ still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
 
 | Research artifact | SHA-256 |
 |---|---|
-| `build/openpda-route-tenfold.exe` | `BCC3126AAFA681B1DD8E49EE189D0335D2D5846EA007B52E5AB881D2FD097660` |
-| `profiles/openpda-tenfold-r3-b5b8683df8e2.profdata` | `B5B8683DF8E296D794F13682170F491259FA3AF2BA73C70D63CA06C70781D834` |
-| Working-tree native sources and headers | `858B737BADA06E3FA52881FC6F5F2AAF044586C2385F718263BA34FC3CC5A5FB` |
+| `build/openpda-route-tenfold.exe` | `A261A5DF4B657930A47800036CFDED018D8D3074EAD830E3BEE827E41E4A13DC` |
+| `profiles/openpda-tenfold-r4-7169e4cf1c0f.profdata` | `7169E4CF1C0F128139348F2177DD3F9BDEE8A52752638232692B5000F24EC7A2` |
+| Working-tree native sources and headers | `A91E7A1BD738AC15FD3CDCC6B2B857554A63C195B31F44554BB45C381B734092` |
 
 The experimental profile was trained on N32, STM32 and Hades with
 `-TrainMixed`. The training build and a second build from the frozen
 profile produced the same binary. Reproduce from this branch with:
 
 ```powershell
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r3-b5b8683df8e2.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r4-7169e4cf1c0f.profdata `
     -Out build/openpda-route-tenfold.exe -ObjDir build/tenfold-rebuild-obj
 ```
 
@@ -32,7 +32,11 @@ The second research build, from `4e0e3cd`, is retained as
 `build/openpda-route-tenfold-r2.exe` (`CFB44496F8A9A4ADF2AC6942D985538DEFB12CD269DC2621F3B906FEFBC48C01`).
 Its frozen profile is `profiles/openpda-tenfold-r2-b72445347bcb.profdata`
 (`B72445347BCB07FCF8B0914FC09FD6EB093AFC0126B157878C9076A58B361BDC`).
-The [third-round log](PERF_TUNING_LOG.md#tenfold-exploration-third-round-2026-11-27)
+The third research build, from `eff77a5`, is retained as
+`build/openpda-route-tenfold-r3.exe` (`BCC3126AAFA681B1DD8E49EE189D0335D2D5846EA007B52E5AB881D2FD097660`).
+Its frozen profile is `profiles/openpda-tenfold-r3-b5b8683df8e2.profdata`
+(`B5B8683DF8E296D794F13682170F491259FA3AF2BA73C70D63CA06C70781D834`).
+The [fourth-round log](PERF_TUNING_LOG.md#tenfold-exploration-fourth-round-2026-11-27)
 records the current comparisons, correctness checks and alternative prototypes.
 
 ## Current delivery
