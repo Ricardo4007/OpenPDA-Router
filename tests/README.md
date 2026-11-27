@@ -23,6 +23,13 @@ object after a header change is not.
 
 Both the LTO and the `-SkipLto` profiles must pass the GPU window parity matrix.
 
+On the tenfold exploration branch, `test_router` also exercises two- and
+four-layer fields that exceed the prepared-row threshold. An all-ones mask
+forces the same graph through the general loop to compare the entire
+distance plane, the early-stop distance and settled-cell count. The index
+self-check covers an appended bridge, a foreign net, geometry replacement,
+reordering and deletion after the component cache has been populated.
+
 ## Suites
 
 | file | covers |

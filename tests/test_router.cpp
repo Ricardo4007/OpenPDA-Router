@@ -963,9 +963,48 @@ void test_prune_keeps_mid_track_plane() {
   check(through == 1, "prune keeps the track that crosses the plane in its middle");
 }
 
+void test_large_field_handoff() {
+  // The all-ones mask describes the same graph but selects the general loop.
+  // Compare the entire distance plane, including tentative costs beyond the
+  // early-stop radius, after preparing rows on different grids in one thread.
+  for (const int layers : {2, 4, 2}) {
+    Grid g = make_grid(12 * NM_PER_MM, 10 * NM_PER_MM, 100'000, Rules{}, layers);
+    std::ranges::fill(g.cells, 0u);
+    std::ranges::fill(g.via_ok, 1);
+    std::ranges::fill(g.via_ok_fixed, 1);
+    for (int y = 8; y < 82; ++y) {
+      const int c = g.idx(0, 55, y);
+      g.set_cell_occ(c, 2);
+      g.set_cell_hist(c, 61'000);
+    }
+    const std::array<int, 2> sources{g.idx(layers - 1, 103, 86), g.idx(0, 104, 87)};
+    const std::array<int, 1> targets{g.idx(0, 6, 6)};
+    std::vector<std::uint8_t> all_cells(g.cells.size(), 1);
+    std::vector<std::uint32_t> actual(g.cells.size()), reference(g.cells.size());
+    FieldSpec spec;
+    spec.grid = &g;
+    spec.net = 1;
+    spec.rip_pen = 60'000;
+    spec.window = {400'000, 400'000, 11'000'000, 9'000'000};
+    spec.sources = sources;
+    for (bool allow_rip : {true, false}) {
+      spec.allow_rip = allow_rip;
+      spec.allow = nullptr;
+      FieldStats hot, general;
+      compute_field(spec, targets, actual.data(), false, &hot);
+      spec.allow = all_cells.data();
+      compute_field(spec, targets, reference.data(), false, &general);
+      check(hot.relaxations > 8192 && hot.early_stopped &&
+            hot.stop_distance == general.stop_distance &&
+            hot.relaxations == general.relaxations && actual == reference,
+            "prepared rows preserve the full tentative field, stop distance and settled count");
+    }
+  }
+}
+
 void test_field_heap_reuse_is_transparent() {
   // A6: `compute_field_cpu` reuses one `thread_local` radix heap per worker
-  // (`clear()` resets the 33 buckets, the size and the last-extracted key).
+  // (`clear()` resets the near and far buckets and the last-extracted key).
   // A field must therefore be independent of what the previous field did with
   // that heap.  Compute A, then a deliberately different B, then A again: the
   // two A results must be byte-identical, including the reported work.
@@ -1321,6 +1360,7 @@ int main() {
   test_field_early_stop_matches_full();
   test_stitch_source_proof();
   test_field_heap_reuse_is_transparent();
+  test_large_field_handoff();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();
   test_field_sealed_window();

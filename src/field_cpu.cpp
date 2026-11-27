@@ -1,10 +1,18 @@
 // Exact cost-to-go on the raster, CPU side.  A multi-source Dijkstra with a
 // radix heap: integer keys, monotone extraction, O(1) amortised per operation.
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <new>
+#include <span>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "openpda/field.hpp"
@@ -31,54 +39,65 @@ using Clock = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-/// A monotone priority queue for 32-bit integer keys.  Push and pop are O(1)
-/// amortised; the 33 buckets are indexed by the highest differing bit against
-/// the last extracted key, which is what keeps the redistribution cheap.
+/// Monotone integer queue. Keys in the current aligned 256-key page need only
+/// a cell ID in their exact-key stack. Farther keys retain both key and cell
+/// in radix buckets indexed by the highest bit differing from the last pop.
 class RadixHeap {
  public:
-  RadixHeap() { for (auto& b : buckets_) b.reserve(1024); }
+  [[nodiscard]] bool empty() const { return near_count_ == 0 && far_mask_ == 0; }
 
-  [[nodiscard]] bool empty() const { return size_ == 0; }
-
-  void push(std::uint32_t key, std::int32_t value) {
-    ++size_;
-    const std::uint32_t k = key ^ last_;
-    const int i = k == 0 ? 0 : std::bit_width(k);
-    buckets_[i].push_back({key, value});
+  void push(std::uint32_t key, std::int32_t cell) {
+    const auto difference = key ^ last_;
+    if (difference < kPageSize) {
+      near_[key & kSlotMask].push_back(cell);
+      ++near_count_;
+    } else {
+      const unsigned slot = std::bit_width(difference) - kPageBits - 1;
+      far_[slot].emplace_back(key, cell);
+      far_mask_ |= std::uint32_t{1} << slot;
+    }
   }
 
-  /// Precondition: !empty().  Returns a (key, value) pair with the smallest key.
   std::pair<std::uint32_t, std::int32_t> pop() {
-    if (buckets_[0].empty()) {
-      int i = 1;
-      while (buckets_[i].empty()) ++i;
-      std::uint32_t best = UINT32_MAX;
-      for (const auto& e : buckets_[i]) best = std::min(best, e.first);
-      last_ = best;
-      auto moved = std::move(buckets_[i]);
-      buckets_[i].clear();
-      for (const auto& e : moved) {
-        const std::uint32_t k = e.first ^ last_;
-        const int j = k == 0 ? 0 : std::bit_width(k);
-        buckets_[j].push_back(e);
-      }
-    }
-    auto top = buckets_[0].back();
-    buckets_[0].pop_back();
-    --size_;
-    return top;
+    if (near_count_ == 0) refill();
+    while (near_[last_ & kSlotMask].empty()) ++last_;
+    auto& stack = near_[last_ & kSlotMask];
+    const auto cell = stack.back();
+    stack.pop_back();
+    --near_count_;
+    return {last_, cell};
   }
 
   void clear() {
-    for (auto& b : buckets_) b.clear();
-    size_ = 0;
+    for (auto& stack : near_) stack.clear();
+    for (auto& bucket : far_) bucket.clear();
     last_ = 0;
+    far_mask_ = 0;
+    near_count_ = 0;
   }
 
  private:
-  std::vector<std::pair<std::uint32_t, std::int32_t>> buckets_[33];
-  std::size_t size_ = 0;
+  [[clang::noinline]] void refill() {
+    const unsigned bucket = std::countr_zero(far_mask_);
+    auto& entries = far_[bucket];
+    std::uint32_t best = UINT32_MAX;
+    for (const auto& entry : entries) best = std::min(best, entry.first);
+    last_ = best;
+    far_mask_ &= ~(std::uint32_t{1} << bucket);
+    // Every redistributed key now shares the chosen key's most significant
+    // differing bit, so push() always targets a lower bucket or the near page.
+    for (const auto& [key, cell] : entries) push(key, cell);
+    entries.clear();
+  }
+
+  static constexpr unsigned kPageBits = 8;
+  static constexpr std::uint32_t kPageSize = std::uint32_t{1} << kPageBits;
+  static constexpr std::uint32_t kSlotMask = kPageSize - 1;
+  std::vector<std::int32_t> near_[kPageSize];
+  std::vector<std::pair<std::uint32_t, std::int32_t>> far_[32 - kPageBits];
+  std::size_t near_count_ = 0;
   std::uint32_t last_ = 0;
+  std::uint32_t far_mask_ = 0;
 };
 
 /// Exact multiply-shift division, for the two integer divisions per popped cell
@@ -394,6 +413,167 @@ bool source_component_excludes_targets(const FieldSpec& spec,
                       [&](int t) { return visited.contains(t); });
 }
 
+namespace {
+
+constexpr std::uint32_t kEntryMask = (std::uint32_t{1} << 26) - 1;
+constexpr std::uint32_t kViaAllowed = std::uint32_t{1} << 26;
+constexpr std::uint32_t kTopEdge = std::uint32_t{1} << 28;
+constexpr std::uint32_t kBottomEdge = std::uint32_t{1} << 29;
+constexpr std::uint32_t kLeftEdge = std::uint32_t{1} << 30;
+constexpr std::uint32_t kRightEdge = std::uint32_t{1} << 31;
+constexpr std::uint64_t kPrepareAfterSettled = 8192;
+constexpr std::size_t kMaxPreparedCells = 8'000'000;
+
+// Each worker owns its allocation, including row flags. Limit their combined
+// capacity so several large simultaneous fields can fall back to the same heap.
+std::uint32_t* prepared_cell_storage(std::size_t count) {
+  constexpr std::size_t max_words = (64u << 20) / sizeof(std::uint32_t);
+  if (count > max_words) return nullptr;
+  static std::atomic<std::size_t> reserved_words{0};
+  struct WorkerRows {
+    std::unique_ptr<std::uint32_t[]> cells;
+    std::size_t capacity = 0;
+    ~WorkerRows() {
+      cells.reset();
+      reserved_words.fetch_sub(capacity, std::memory_order_relaxed);
+    }
+  };
+  thread_local WorkerRows storage;
+  if (count <= storage.capacity) return storage.cells.get();
+  const auto growth = count - storage.capacity;
+  if (reserved_words.fetch_add(growth, std::memory_order_relaxed) > max_words - growth) {
+    reserved_words.fetch_sub(growth, std::memory_order_relaxed);
+    return nullptr;
+  }
+  storage.cells.reset();
+  storage.cells.reset(new (std::nothrow) std::uint32_t[count]);
+  if (!storage.cells) {
+    reserved_words.fetch_sub(count, std::memory_order_relaxed);
+    storage.capacity = 0;
+    return nullptr;
+  }
+  storage.capacity = count;
+  return storage.cells.get();
+}
+
+// Continue the current Dijkstra search. The heap, global cell indices, source
+// set, and partially filled distance plane remain valid across the handoff.
+// A prepared cell carries its entering penalty (kEntryMask denotes blocked),
+// via permission, and any edges of the search window it lies on.
+template <int Layers>
+void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
+                                 const FastDiv& divide_width, const std::uint64_t* source_bits,
+                                 std::uint32_t* entries, std::uint32_t* dist, RadixHeap& heap,
+                                 std::uint64_t& settled, std::uint32_t& best_source) {
+  static_assert(Layers == 2 || Layers == 4);
+  const Grid& grid = *spec.grid;
+  const int width = grid.W;
+  const int cells_per_layer = grid.N;
+  constexpr unsigned char row_prepared = 1, neighbours_ready = 2;
+  auto* row_flags = reinterpret_cast<unsigned char*>(
+      entries + static_cast<std::size_t>(cells_per_layer) * Layers);
+  std::fill_n(row_flags, grid.H, static_cast<unsigned char>(0));
+
+  const auto prepare_row = [&](int y) {
+    if (row_flags[y] & row_prepared) return;
+    row_flags[y] |= row_prepared;
+    const int first = y * width + window.x0;
+    const int end = y * width + window.x1 + 1;
+    const std::uint32_t row_edges = (y == window.y0 ? kTopEdge : 0) |
+                                    (y == window.y1 ? kBottomEdge : 0);
+
+    for (int column_cell = first; column_cell < end; ++column_cell) {
+      std::array<std::uint32_t, Layers> words;
+      bool any_own = false;
+      bool any_fixed = false;
+      bool any_conflict = false;
+      for (int layer = 0; layer < Layers; ++layer) {
+        const auto word = grid.cells[layer * cells_per_layer + column_cell];
+        words[layer] = word;
+        const auto owner = cell_word_occ(word);
+        any_own |= owner == spec.net;
+        any_fixed |= cell_word_fixed(word) != 0;
+        any_conflict |= owner == kOccConflict;
+      }
+      const bool exempt = !any_fixed && (spec.permissive_via ||
+                                        (any_own && grid.via_ok_fixed[column_cell]));
+      const bool can_via = spec.allow_via && !any_conflict &&
+                           (grid.via_ok[column_cell] || exempt);
+      const auto flags = row_edges | (can_via ? kViaAllowed : 0);
+      for (int layer = 0; layer < Layers; ++layer) {
+        const auto word = words[layer];
+        const auto owner = cell_word_occ(word);
+        const bool foreign = owner != 0 && owner != spec.net;
+        const bool blocked = owner == kOccConflict ||
+                             (cell_word_fixed(word) != 0 && owner != spec.net) ||
+                             (!spec.allow_rip && foreign);
+        std::uint32_t entry = 0;
+        if (blocked) entry = kEntryMask;
+        else if (foreign) entry = spec.rip_pen + cell_word_hist(word);
+        entries[layer * cells_per_layer + column_cell] = flags | entry;
+      }
+    }
+    for (int layer = 0; layer < Layers; ++layer) {
+      entries[layer * cells_per_layer + first] |= kLeftEdge;
+      entries[layer * cells_per_layer + end - 1] |= kRightEdge;
+    }
+  };
+
+  while (!heap.empty()) {
+    const auto [distance, cell] = heap.pop();
+    if (distance > best_source) break;
+    if (distance > dist[cell]) continue;
+    ++settled;
+
+    // Two or four contiguous layer planes; comparisons avoid an integer divide.
+    int layer = cell >= cells_per_layer;
+    if constexpr (Layers == 4)
+      layer += (cell >= 2 * cells_per_layer) + (cell >= 3 * cells_per_layer);
+    const int column_cell = cell - layer * cells_per_layer;
+    const int y = static_cast<int>(fast_div(divide_width, static_cast<std::uint32_t>(column_cell)));
+    if (!(row_flags[y] & neighbours_ready)) {
+      if (y > window.y0) prepare_row(y - 1);
+      prepare_row(y);
+      if (y < window.y1) prepare_row(y + 1);
+      row_flags[y] |= neighbours_ready;
+    }
+    if (source_bits && ((source_bits[cell >> 6] >> (cell & 63)) & 1u))
+      best_source = distance;
+
+    const auto relax = [&](int next, std::uint32_t step) {
+      const auto entry = entries[next] & kEntryMask;
+      if (entry == kEntryMask) return;
+      const auto candidate = static_cast<std::uint64_t>(distance) + step + entry;
+      if (candidate < dist[next]) {
+        dist[next] = static_cast<std::uint32_t>(candidate);
+        heap.push(dist[next], next);
+      }
+    };
+
+    // Preserve the ordinary loop's neighbour insertion order, including vias.
+    const auto flags = entries[cell];
+    if (!(flags & kTopEdge)) {
+      relax(cell - width, kCostStraight);
+      if (!(flags & kLeftEdge)) relax(cell - width - 1, kCostDiagonal);
+      if (!(flags & kRightEdge)) relax(cell - width + 1, kCostDiagonal);
+    }
+    if (!(flags & kBottomEdge)) {
+      relax(cell + width, kCostStraight);
+      if (!(flags & kLeftEdge)) relax(cell + width - 1, kCostDiagonal);
+      if (!(flags & kRightEdge)) relax(cell + width + 1, kCostDiagonal);
+    }
+    if (!(flags & kLeftEdge)) relax(cell - 1, kCostStraight);
+    if (!(flags & kRightEdge)) relax(cell + 1, kCostStraight);
+    if (flags & kViaAllowed) {
+      for (int other = 0; other < Layers; ++other)
+        if (other != layer) relax(other * cells_per_layer + column_cell, spec.via_cost);
+    }
+  }
+}
+
+}  // namespace
+
+
 bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targets,
                        std::uint32_t* dist, FieldStats* stats) {
   const auto t0 = Clock::now();
@@ -473,14 +653,8 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
   }
   std::uint32_t best_src = kDistInf;
 
-  // A6: one heap per worker, reused across fields.  A fresh `RadixHeap` reserved
-  // 33 buckets of 1024 entries (264 KB) and then grew them again to the field's
-  // working set, so every field paid that allocation and its first-touch page
-  // faults.  `clear()` keeps the capacity and resets the whole heap state (all
-  // 33 buckets, the size and the last-extracted key), so a reused heap is
-  // indistinguishable from a fresh one: the bucket order is push order either
-  // way, and `pop()` never observes capacity.  The reference is taken once so
-  // the loop sees a plain local address instead of a TLS access per pop.
+  // Every worker reuses its heap across fields. An early stop may leave
+  // pending keys, so reset the stacks, page position and occupancy mask.
   thread_local RadixHeap tls_heap;
   RadixHeap& heap = tls_heap;
   heap.clear();
@@ -520,7 +694,35 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
   // cell (three dependent loads instead of one).
   const std::uint64_t* const src_bits_ptr = src_bits.data();
 
+  // The compact entry word must represent every finite soft-copper fee.
+  // Diagnostics, non-unit costs and restricted masks use the ordinary loop.
+  const bool prepare_rows = !diagnostics && (L == 2 || L == 4) &&
+      spec.allowed_layers == 0xFF && !spec.allow && !spec.via_allow &&
+      spec.layer_costs == kUnitLayerCosts &&
+      std::ranges::all_of(spec.layer_dirs, [](auto mask) { return mask == kAllDirections; }) &&
+      (!spec.allow_rip || spec.rip_pen < kEntryMask - UINT16_MAX) &&
+      static_cast<std::size_t>(plane) <= kMaxPreparedCells;
+  auto handoff_after = prepare_rows ? kPrepareAfterSettled : UINT64_MAX;
   while (!heap.empty()) {
+    if (relaxations == handoff_after) {
+      const auto flag_words = (static_cast<std::size_t>(H) + sizeof(std::uint32_t) - 1) /
+                              sizeof(std::uint32_t);
+      if (auto* entries = prepared_cell_storage(static_cast<std::size_t>(plane) + flag_words)) {
+        const FieldWindow window{x0, y0, x1, y1};
+        const auto* sources = any_src ? src_bits_ptr : nullptr;
+        if (L == 2) {
+          continue_with_prepared_rows<2>(spec, window, div_w, sources, entries, dist, heap,
+                                         relaxations, best_src);
+        } else {
+          continue_with_prepared_rows<4>(spec, window, div_w, sources, entries, dist, heap,
+                                         relaxations, best_src);
+        }
+        break;
+      }
+      // Other workers can own the available scratch. Continue this exact heap
+      // through the general loop without retrying the allocation on stale pops.
+      handoff_after = UINT64_MAX;
+    }
     const auto [d, u] = heap.pop();
     // Early stop: once the smallest unsettled key is larger than the closest
     // source cell already reached, no remaining cell can produce a shorter

@@ -3,6 +3,30 @@
 Updated 2026-11-27. The executable, frozen profile and board fixtures are
 local files. The manifest records the hashes used for this delivery.
 
+## Tenfold research build
+
+The working sources on `codex/tenfold-routing-exploration` build a separate
+experimental executable. The release installed for the OpenPDA pipeline
+still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
+
+| Research artifact | SHA-256 |
+|---|---|
+| `build/openpda-route-tenfold.exe` | `40BCB0B663CFAA429D9BD4A476899CC31C98FDB33F1A775278ABF5CBF8278EA6` |
+| `profiles/openpda-tenfold-29c8dfe5cb82.profdata` | `29C8DFE5CB82248FF13A66E0270415E79705058ADB775EB6E3E383FD9B7F02FB` |
+| Working-tree native sources and headers | `C44078737B832ACB7042BD5161109B205F5A9122B0A5C7803B140C1CCFAA9F68` |
+
+The experimental profile was trained on N32, STM32 and Hades with
+`-TrainMixed`. The training build and a second build from the frozen
+profile produced the same binary. Reproduce from this branch with:
+
+```powershell
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-29c8dfe5cb82.profdata `
+    -Out build/openpda-route-tenfold.exe -ObjDir build/tenfold-rebuild-obj
+```
+
+The [research log](PERF_TUNING_LOG.md#2026-11-27--tenfold-exploration-cold-cpu-routes)
+identifies the accepted research code, other candidates, quality gates and timings.
+
 ## Current delivery
 
 - Executable `build/openpda-route.exe`, SHA-256
@@ -121,6 +145,8 @@ Do not use any historical binary for A/B or delivery.
 | `tests/hades/HadesMicro/HadesMicro.kicad_pcb` | `7265FC8B3A9F1D244AAEB9A458F27F0B586F7F758EF02F9084EEC0352CC5D26C` |
 
 ## Rebuild and check
+
+Use the release source commit listed above for these delivery commands.
 
 ```powershell
 # Reproducible delivery from the frozen profile (two builds are byte-identical)

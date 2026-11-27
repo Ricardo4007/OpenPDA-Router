@@ -1183,3 +1183,137 @@ Verdict. Install `F4531B7D…` as `build/openpda-route.exe`. Rebuilding from
 same binary. A post-install STM32 signals run reproduced `A62C1C13…` and
 closed all 48 input opens. The previous executable remains available as
 `build/openpda-route-memo-pgo.exe`. [Delivery manifest](ARTIFACTS.md#current-delivery)
+
+## 2026-11-27 — Tenfold exploration, cold CPU routes
+
+Control: commit `cd952181468720ec6c84ee51c4e25eba9801d9bd`, binary
+`F4531B7DB0447996CD5E754A28D739C88B6B5589F6F1C13451ED001C9303B4BA`,
+frozen mixed profile `802930C5…`, i7-14700HX, 28 logical processors.
+Each phase runs in a fresh process. Both executables receive identical board
+bytes, rules, budgets and options. The phase harness checks all four output
+SHA-256s and every non-timing report field. The [benchmark instructions](bench/README.md)
+give the command. Raw comparisons are local under `build/tenfold-1795746636174/`.
+
+### Prototype screens
+
+| Prototype | Rounds | Four-phase paired speedup | Experiment |
+|---|---:|---:|---|
+| Exact 256-key page with radix overflow | 1 | 0.77× | Keep 32-bit cell IDs for near keys and LIFO order for ties. |
+| AVX2 eight planar neighbours | 1 | 0.88× | Compute all improvements together and publish them in scalar order. |
+| Lazy row costs | 1 | 0.89× | Precompute occupancy, entry cost, window edges and via permission on visited rows. |
+| AVX2 plus paged queue | 1 | 0.82× | Combine vector relaxation and near-key stacks. |
+| Lazy row costs plus paged queue | 1, then 2 | 0.92×, then 1.47× | Large timing variation merited a mixed-PGO retrain and another control. |
+| Prune geometry and island-membership cache | 1 | 0.74× | Screened on exact geometry and existing net order. |
+| Incremental connected components | 2 | 1.21× | Process appended members and reset the partition on index rebuild. |
+| 64-cell bit wave, additive fields | 2 | 1.15× | Other field specifications use the baseline solver. |
+| Bounded bit wave with exact rip/history overflow | 4 | 0.70× | Combine bit masks at equal distance, retaining tentative distances above the stop radius. |
+| Short distance-ring with per-word proposal merging | 2 | 0.77× | Aggregating overlapping proposals passed distance and counter differentials but cost more wall time on all four phases. |
+| Retrained row costs, paged queue and incremental components | 4 | 1.22× | Faster in 4/4 rounds. Range 1.20–1.37×. |
+
+One-round screens identify hypotheses. They do not support release decisions.
+The initial overlays reused the release profile. Clang can discard counts
+when a hot function's control flow changes. Both row/queue/component
+finalists were retrained on the mixed workload before their paired runs.
+In the four-round screen a second instance of the identical control binary
+gave 0.86× against the first. All screens in the table matched the controls.
+The original queue differential compared 2,259,424 exact pops; two AVX2
+variants matched 2,200 synthetic fields including diagnostic limits and
+overflow states. The bounded bit wave matched 800 random fields with and
+without rip, and another 800 under forced memory pressure. For Hades signals
+the first row/queue/component package used 236.8 MiB peak working set in
+a separate sweep, against 167.8 MiB for the release.
+
+### How much repeated work is available?
+
+A diagnostic executable recorded only actual cold-process CPU field calls.
+The full-input fingerprint used shape, physical grid planes, masks and
+policy, and ordered seeds and sources. STM32 signals/GND and Hades
+signals/GND had respectively 53 / 47 / 225 / 126 calls and **zero** matching
+full inputs, even counting overlapping calls. On adjacent calls whose
+physical grid changed, the unchanged fractions of aligned 32×32 all-layer
+tiles were 98.40% / 99.19% / 98.81% / 99.60%. Geometry equality can support
+reuse of local costs. A distance also depends on sources and incoming paths.
+The probe reproduced every board and non-timing field. Its hashing overhead
+was excluded from every speed measurement.
+
+The prepared-row candidate retains the original graph, cell IDs, radix
+insertion order, source-selection rule and traceback. Small fields, diagnostic
+limits and unsupported restrictions remain on the general loop. After 8,192
+settled cells an eligible two- or four-layer field can prepare rows on demand.
+The retained implementation caps all worker row storage, including flags,
+at 64 MiB per process. Declining storage continues the same heap and distance
+plane. The incremental geometry index preserves ascending group and member
+order and discards cached components on a full rebuild.
+
+A second diagnostic fingerprinted **the solved distance planes**, including
+tentative values above the stop distance. For each field the per-tile count
+of finite cells at or below the stop distance equalled its actual CPU settled
+count. All 451 fields passed this check and all four boards matched again.
+For each tile we searched all previously completed fields in the same route
+process. Empty untouched tiles contribute zero to the denominator and numerator.
+
+| Fraction of settled cells in matching tiles | STM32 signals | STM32 GND | Hades signals | Hades GND |
+|---|---:|---:|---:|---:|
+| Same position, physical tile, field policy and all output distances | 52.81% | 36.20% | 24.56% | 45.72% |
+| Same position and all output distances, ignoring input differences | 52.81% | 44.92% | 30.88% | 55.06% |
+
+These are hindsight matches against an unlimited archive. A useful cache
+would still have to establish equivalence before solving. On Hades signals
+even the first oracle covers less than a quarter of the settled cells. A
+follow-up tile engine should measure the cost of evaluating local boundary
+transfer functions for *different incoming distances*. Replaying a previously
+solved whole tile alone cannot account for the work reduction sought here.
+Probe summaries are in `build/tenfold-budget/{reuse,tileoracle}/summary.json`.
+
+### Retained research build and six-round gate
+
+The retained code combines exact near-key stacks, row preparation and
+incremental connectivity. Both row flags and costs share the 64 MiB
+reservation. The original release remains installed for OpenPDA. The
+separate research executable is `40BCB0B663CFAA429D9BD4A476899CC31C98FDB33F1A775278ABF5CBF8278EA6`.
+It was built twice with the same frozen mixed profile, `29C8DFE5…`.
+The [artifact manifest](ARTIFACTS.md#tenfold-research-build) contains the full
+hashes and rebuild command.
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/tenfold-replay
+```
+
+| Fixed phase | Release median s | Trial median s | Median paired speedup | Peak working set, release → trial MiB |
+|---|---:|---:|---:|---:|
+| STM32 signals | 0.431 | 0.326 | 1.320× | 123.88 → 139.67 |
+| STM32 GND | 0.635 | 0.479 | 1.324× | 29.91 → 38.85 |
+| Hades signals | 5.525 | 4.174 | 1.346× | 168.43 → 222.75 |
+| Hades GND | 5.079 | 4.192 | 1.222× | 108.31 → 132.02 |
+
+The median sum of the four phase times was 11.638 s for the control and
+9.160 s for the trial in this measurement window. The six paired total
+speedups were 1.267, 1.303, 1.264, 1.316, 1.274 and 1.269, for a median
+of **1.272×**. All 24 phase pairs improved. Including process startup, I/O
+and shutdown gave a median paired total speedup of 1.265×. Peak working sets
+come from a separate 50 ms sampling sweep. The 10× target for this window
+was 1.164 s. Hades GND alone retained a median lower bound of 1.281 s
+outside field compute, including 0.404 s of prune in the research build.
+
+All timed output digests and all non-timing report fields matched the release.
+Fixed-input KiCad 10.0.8 DRC gave 21 / 4 / 49 / 11 unconnected items with
+the same class sets. All individual class counts outside inherited Hades
+`shorting_items` were identical. The two independently refilled, full Hades
+workflows each ended with 7 unconnected items. Both LTO and diagnostic native
+suites passed including GPU parity, the prepared-row handoff and the append,
+reorder, replacement and deletion connectivity cases. The four N32 replays
+matched 119 archived board files byte for byte. Raw outputs are in
+`build/tenfold-1795746636174/verified-final`, `verified-quality` and the four `verified-stage5_*`
+directories. Timing is for ordinary cold routes with the original batch,
+passes, resolution and CPU backend.
+
+In two additional matched `-SkipPgo` rounds, `236F1764…` → `21531ECF…`
+gave 1.606× overall (1.855× / 1.800× / 1.758× / 1.416× by phase). The
+six-round PGO result above is the comparison to the actual shipped binary.
+Peak working set remained below 256 MiB on both performance boards. The
+independent full Hades KiCad runs ended at 262 vs 254 violations; the only
+class count that changed was inherited PTH `shorting_items`, 60 vs 52.
+
+Verdict: retain the prototype on the exploration branch with its separate
+binary and frozen profile. Tenfold end-to-end speedup remains open.

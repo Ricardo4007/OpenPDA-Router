@@ -31,6 +31,22 @@ prints a `PERF_TUNING_LOG.md` entry.  Add `--skip-hades` for a quick run;
 
 ## Scripts
 
+Run paired comparisons on the fixed four phases from the repository root,
+using a fresh output directory for each series.
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+    --candidate trial build/openpda-route-trial.exe --rounds 4 --out-dir build/compare-trial
+```
+
+Repeat `--candidate NAME EXE` to compare several binaries. The script pins
+both input digests, strips Hades once without refill, and runs an untimed
+reference to produce the shared GND inputs. It interleaves the timed processes
+and checks board bytes and non-timing report fields on every run.
+`inputs.json` records the inputs and binary hashes, `samples.jsonl` holds the
+raw router and process times, and `summary.json` gives paired per-phase and
+four-phase speedups. Use `perf_bench.py` for the KiCad DRC and refill gate.
+
 - `perf_bench.py` — two-board entry above.
 - `hades_route.py` — full Hades chain: strip, signals, GND, refill, DRC,
   optional post-refill prune, close rounds.  `--router` selects the binary.

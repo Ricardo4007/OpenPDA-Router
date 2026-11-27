@@ -59,6 +59,28 @@ using Clock = std::chrono::steady_clock;
 void cells_of_item(const Grid& g, const Item& item, std::vector<std::int32_t>& out,
                    bool clear_first);
 
+struct UnionFind {
+  std::vector<int> parent;
+  void reset(std::size_t n) {
+    parent.resize(n);
+    std::iota(parent.begin(), parent.end(), 0);
+  }
+  int find(int a) {
+    while (parent[a] != a) {
+      parent[a] = parent[parent[a]];
+      a = parent[a];
+    }
+    return a;
+  }
+  void join(int a, int b) {
+    a = find(a);
+    b = find(b);
+    if (a != b) parent[a] = b;
+  }
+};
+
+using Cluster = std::vector<std::uint32_t>;
+
 // ---------------------------------------------------------------------------
 // A uniform spatial hash over item bounding boxes.  Rebuilt whenever the item
 // list changes, which is cheap (a few thousand items).
@@ -77,6 +99,8 @@ class ItemIndex {
     count_ = items.size();
     bucket_ = bucket;
     sparse_.clear();
+    components_.parent.clear();
+    net_members_.clear();
     // Item geometry/count changed: no cached cell list can be trusted.
     cells_.clear();
     cells_valid_.clear();
@@ -176,6 +200,8 @@ class ItemIndex {
 
   [[nodiscard]] std::span<const Item> items() const { return {items_, count_}; }
 
+  [[nodiscard]] std::vector<Cluster> partition(std::uint32_t net) const;
+
  private:
   [[nodiscard]] static std::uint64_t grid_signature(const Grid& g) {
     std::uint64_t h = static_cast<std::uint64_t>(g.W);
@@ -214,6 +240,16 @@ class ItemIndex {
   mutable std::vector<std::vector<std::int32_t>> cells_;
   mutable std::vector<std::uint8_t> cells_valid_;
   mutable std::uint64_t cells_sig_ = 0;
+
+  // Query-only workers never use this mutable serial partition cache.
+  struct NetMembers {
+    std::vector<std::uint32_t> items;
+    std::size_t connected = 0;
+    std::vector<Cluster> groups;
+  };
+  mutable UnionFind components_;
+  mutable std::unordered_map<std::uint32_t, NetMembers> net_members_;
+
   mutable std::vector<std::int32_t> cells_empty_;
 };
 
@@ -272,26 +308,6 @@ class ReferenceItemIndex {
   mutable std::uint32_t gen_ = 0;
 };
 
-struct UnionFind {
-  std::vector<int> parent;
-  void reset(std::size_t n) {
-    parent.resize(n);
-    std::iota(parent.begin(), parent.end(), 0);
-  }
-  int find(int a) {
-    while (parent[a] != a) {
-      parent[a] = parent[parent[a]];
-      a = parent[a];
-    }
-    return a;
-  }
-  void join(int a, int b) {
-    a = find(a);
-    b = find(b);
-    if (a != b) parent[a] = b;
-  }
-};
-
 /// Clearance two items owe each other.  An item's explicit value (a pad
 /// override, a `--net-clearance` value, a neckdown piece) replaces the board
 /// default; the pair needs the larger of the two.  This is KiCad's rule: the
@@ -337,7 +353,6 @@ struct UnionFind {
   return 0xFFu;
 }
 
-using Cluster = std::vector<std::uint32_t>;
 
 /// Index of the first copper layer named by a mask (segments have exactly one).
 [[nodiscard]] int first_layer(std::uint8_t mask) {
@@ -414,46 +429,53 @@ using Cluster = std::vector<std::uint32_t>;
 /// of the same edge set, and the emit loop walks `members` in ascending index
 /// order, so the groups, their order and every member are identical to the
 /// pairwise version.  Downstream code indexes these vectors, so that matters.
-std::vector<Cluster> clusters_of(const ItemIndex& index, std::uint32_t net) {
-  const auto all = index.items();
-  std::vector<std::uint32_t> members;
-  for (std::uint32_t i = 0; i < all.size(); ++i)
-    if (all[i].net == net) members.push_back(i);
-  if (members.size() < 2) {
-    if (members.empty()) return {};
-    return {std::move(members)};
+std::vector<Cluster> ItemIndex::partition(std::uint32_t net) const {
+  const auto all = items();
+  // build() clears both caches on replacement, deletion or rollback.
+  // append() requires the existing items and their geometry to be unchanged.
+  const auto indexed = components_.parent.size();
+  if (indexed < all.size()) {
+    components_.parent.resize(all.size());
+    std::iota(components_.parent.begin() + static_cast<std::ptrdiff_t>(indexed),
+              components_.parent.end(), static_cast<int>(indexed));
+    for (std::size_t i = indexed; i < all.size(); ++i)
+      net_members_[all[i].net].items.push_back(static_cast<std::uint32_t>(i));
   }
-
-  // Union-find over item indices rather than member slots: the query returns
-  // board-wide indices, so this needs no index -> slot map.
-  UnionFind uf;
-  uf.reset(all.size());
+  const auto match = net_members_.find(net);
+  if (match == net_members_.end()) return {};
+  auto& state = match->second;
+  if (state.connected == state.items.size()) return state.groups;
   std::vector<std::uint32_t> near;
-  for (const std::uint32_t mi : members) {
-    const Item& a = all[mi];
-    const Rect ba = geom::bbox(a);
-    index.query(ba, 0, near);
-    for (const std::uint32_t j : near) {
-      // `members` is ascending, so `j > mi` visits each member pair once; a
-      // candidate below `mi` was handled when its own member was.
-      if (j <= mi) continue;
-      const Item& b = all[j];
-      if (b.net != net) continue;  // the index is board-wide
-      if (!geom::shares_layer(a, b)) continue;
-      if (!ba.overlaps(geom::bbox(b))) continue;
-      if (geom::touches(a, b)) uf.join(static_cast<int>(mi), static_cast<int>(j));
+  for (std::size_t k = state.connected; k < state.items.size(); ++k) {
+    const auto i = state.items[k];
+    const auto& item = all[i];
+    const Rect box = geom::bbox(item);
+    query(box, 0, near);
+    for (const auto j : near) {
+      if (j >= i) continue;
+      const auto& previous = all[j];
+      if (previous.net != net || !geom::shares_layer(previous, item)) continue;
+      if (!box.overlaps(geom::bbox(previous))) continue;
+      if (geom::touches(previous, item))
+        components_.join(static_cast<int>(j), static_cast<int>(i));
     }
   }
-
-  std::unordered_map<int, int> slot;
-  std::vector<Cluster> out;
-  for (const std::uint32_t mi : members) {
-    const int root = uf.find(static_cast<int>(mi));
-    auto [it, inserted] = slot.emplace(root, static_cast<int>(out.size()));
-    if (inserted) out.emplace_back();
-    out[static_cast<std::size_t>(it->second)].push_back(mi);
+  // Canonicalize exactly as the full scan: the first member in each
+  // component fixes its output position independently of union root IDs.
+  state.connected = state.items.size();
+  state.groups.clear();
+  std::unordered_map<int, std::size_t> slot;
+  for (const auto i : state.items) {
+    const auto root = components_.find(static_cast<int>(i));
+    const auto [it, inserted] = slot.try_emplace(root, state.groups.size());
+    if (inserted) state.groups.emplace_back();
+    state.groups[it->second].push_back(i);
   }
-  return out;
+  return state.groups;
+}
+
+std::vector<Cluster> clusters_of(const ItemIndex& index, std::uint32_t net) {
+  return index.partition(net);
 }
 
 /// Order in which the pass loop visits a net's clusters.  `nearest` starts
@@ -1801,8 +1823,45 @@ bool item_index_self_check() {
     empty_ref.build({}, 2 * NM_PER_MM);
     ok = ok && same_candidates(empty, empty_ref, Rect{0, 0, NM_PER_MM, NM_PER_MM}, 0);
   }
-  if (!ok) std::fprintf(stderr, "item_index_self_check: mismatch at stage %d\n", stage);
-  return ok;
+  if (!ok) {
+    std::fprintf(stderr, "item_index_self_check: mismatch at stage %d\n", stage);
+    return false;
+  }
+
+  // Query both nets before any append. The bridge must merge the cached
+  // groups while preserving their canonical ascending member indices.
+  auto expect_partition = [&](std::uint32_t net, const std::vector<Cluster>& expected,
+                              const char* operation) {
+    if (clusters_of(idx, net) == expected) return true;
+    std::fprintf(stderr, "cluster partition after %s on net %u differs\n", operation, net);
+    return false;
+  };
+  constexpr nm mm = NM_PER_MM;
+  items.clear();
+  seg(1, kLayerF, 0, 0, mm, 0, 200'000);            // 0
+  seg(2, kLayerF, 0, 0, mm, 0, 200'000);            // 1: identical shape, other net
+  seg(1, kLayerF, 3 * mm, 0, 4 * mm, 0, 200'000);  // 2
+  idx.build(items, 2 * mm);
+  if (!expect_partition(1, {{0}, {2}}, "build") ||
+      !expect_partition(2, {{1}}, "build")) return false;
+  seg(1, kLayerF, mm, 0, 3 * mm, 0, 200'000);       // 3: bridges 0 and 2
+  idx.update(items);
+  if (!expect_partition(2, {{1}}, "foreign append") ||
+      !expect_partition(1, {{0, 2, 3}}, "bridge append")) return false;
+
+  // In-place geometry edits require a full rebuild. A shorter or replaced
+  // item span reaches the same invalidation through update().
+  items[3].a.y = items[3].b.y = mm;
+  idx.build(items, 2 * mm);
+  if (!expect_partition(1, {{0}, {2}, {3}}, "moving bridge")) return false;
+  std::vector<Item> reordered(items.rbegin(), items.rend());
+  idx.update(reordered);
+  if (!expect_partition(1, {{0}, {1}, {3}}, "same-size replacement") ||
+      !expect_partition(2, {{2}}, "same-size replacement")) return false;
+  reordered.erase(reordered.begin());
+  idx.update(reordered);
+  return expect_partition(1, {{0}, {2}}, "erase") &&
+         expect_partition(2, {{1}}, "erase");
 }
 
 bool cells_cache_self_check() {

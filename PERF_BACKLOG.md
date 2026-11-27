@@ -1,5 +1,33 @@
 # Router performance backlog and working rules
 
+## Tenfold runtime exploration (2026-11-27)
+
+The starting point is commit `cd952181468720ec6c84ee51c4e25eba9801d9bd`
+and its mixed-PGO release `F4531B7D…`. Measure the four standard CPU phases
+on fixed inputs. For each paired round, divide the sum of the four control
+times by the sum of the four candidate times. The tenfold target is 10.0
+on the median of these ratios. Report every phase alongside the aggregate.
+Each process starts from its input board. KiCad preparation and DRC are
+timed separately from the router. Preserve the routing graph, edge costs,
+source selection, commit order, traceback decisions, board bytes and all
+non-timing report fields.
+
+The four archived runs of this release give a median combined runtime of
+23.22 s and a target of 2.32 s on that measurement window. Field time sums
+over workers. An upper bound on field wall time in these runs is the smaller
+of that sum and the wall time in the ordinary passes plus stitch. Under the
+fixed-cost assumption for all other work, making field compute ten times
+faster gives an optimistic median aggregate ceiling of 4.57×. Even removing
+the entire field cost gives 7.58×. Hades GND alone spends at least
+2.46–2.83 s outside field compute, including about 0.80–0.89 s in prune.
+These bounds motivate experiments in connectivity and geometry as well as
+the field engine. Actual comparisons use a contemporary, interleaved control.
+
+The first trials cover integer queue layout, planar AVX2 relaxation, lazy
+row cost preparation, exact word-parallel wavefronts, per-item pour
+membership and incremental same-net connectivity. Record results and
+acceptance decisions in [the tuning log](PERF_TUNING_LOG.md).
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery
