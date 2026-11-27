@@ -1783,3 +1783,131 @@ Even eliminating both GND phases completely would give a median paired
 upper bound of 7.07× over release at the observed signals times in
 `final-ab`. Hades signals alone took 2.606 s on the combined build
 against a 2.050 s budget for all four phases at 10×.
+
+## Tenfold exploration, fifth round (2026-11-27)
+
+The control for this round is `dfce0a0` (research binary `A261A5DF…`).
+The new opt-in CPU mode, `--focused-field`, targets successful single-net
+searches on the current grid. It keeps the original Dijkstra costs, source
+selection order, traceback, and geometry checks.
+
+The solver starts with a 40-cell margin around the rectangle containing
+all sources, intersected with the caller's search window. It seeds the
+ordinary field with the targets inside that rectangle. Every path that
+visits an omitted cell needs at least 41 planar moves from a source.
+Each costs at least 10, including when the path changes layers. A local
+winning price below 410 therefore certifies every equally cheap path.
+At equality the solver must expand the window to retain outside ties.
+Later trials use the same proof with their actual radius. An inconclusive
+trial falls back to the caller's original window after at most three probes.
+
+Only immediate serial picks and repairs consume focused labels. The
+parallel job queue can reuse a precomputed field after other copper has
+been committed. Such a traceback can consult fallback neighbours outside
+the original optimal paths, so those jobs retain the ordinary field.
+The public numeric-field API continues to return its original distance
+plane. Each speculative Dijkstra run contributes its settled cells to
+the work counter, including unsuccessful probes. Existing unreachable
+certificates retain their equivalent counts. The default mode retains
+the original counters.
+
+### Candidate screens
+
+All timings below use the two pinned boards. These two-round screens used
+the frozen fourth-round profile and are separate from the retrained timings.
+
+| Experimental search | Four-phase speedup vs round 4 | Decision |
+|---|---:|---|
+| Certified source window, including precomputed jobs | 1.663× | Four board hashes matched. Restrict use to fresh grids to protect stale-field traceback. |
+| Certified source window on fresh grids | 1.652× | Retained and extended to immediate repairs. |
+| Window spanning the nearest target, with reflected octile boundary bounds | 1.653× | More work per target with similar overall speed. |
+| A* with an admissible octile estimate to the source box, on fresh grids | 1.664× | Comparable speed with a second relaxation loop. Including precomputed jobs raised Hades signals from six to seven router opens, so that variant failed the quality gate. |
+| Forward multi-source search followed by reverse traversal of all tight edges | 1.086× | Preserved the boards on fresh grids. Reconstruction and fallback offset most of the savings. |
+
+Two additional candidates accepted the first reachable local path without
+checking the escape-price certificate. Each ran both phases on fixed
+inputs and on its own preceding signals output. Both produced zero
+router-created geometry violations. KiCad rejected the tradeoff. Starting
+at radius 12 raised STM32 fixed-input GND unconnected items from four to
+five, and Hades chained GND from 11 to 14. Radius 40 improved Hades
+signals router opens from six to four and KiCad unconnected items from
+49 to 48, but introduced an `isolated_copper` finding and two additional
+STM32 GND `track_dangling` findings. Neither variant was accepted.
+
+### Work and correctness
+
+| Fixed phase | Round 4 / new default settled cells | Focused settled cells | Work removed | KiCad unconnected items |
+|---|---:|---:|---:|---:|
+| STM32 signals | 15,577,607 | 5,602,051 | 64.0% | 21 |
+| STM32 GND | 19,156,654 | 9,299,851 | 51.5% | 4 |
+| Hades signals | 117,473,996 | 94,664,821 | 19.4% | 49 |
+| Hades GND | 85,267,879 | 36,189,130 | 57.6% | 11 |
+
+The final candidate in both modes reproduced all four fixed board hashes.
+Every non-timing report field matched except the documented work count
+in focused mode. Both native Clang test profiles passed, including the GPU
+parity matrix. A 360-case randomized CPU differential checked every tied
+winning source and followed all tight predecessors across 7,291 optimal
+cells and 3,519 branching ties. All 327 successful cases and 33 exhausted
+cases matched. They included layer and direction restrictions, clipped
+windows, zero- and high-price vias, soft-copper fees, and overflow.
+
+On the four real phases, a diagnostic independently ran the original
+field at each of 221 successful certificates, checked the winning source
+set, and compared the prices on all optimal continuations from those
+sources. All 160,662 visited path cells matched, including 113,133 with
+multiple equal-cost choices. With the option enabled, the four N32
+functional replays reproduced all 48 / 32 / 26 / 13 archived boards
+from round 4. The local replay recorded 194 flag-enabled router invocations.
+
+Fixed-phase peak working sets with the option were 141.47 / 36.37 /
+223.70 / 131.89 MiB. The DRC class sets matched; the only count variation
+on identical boards came from inherited Hades PTH-pad shorts. Independent
+Hades refill and DRC finished at seven unconnected items. Round 4 and the
+focused build reported 259 and 255 violations, respectively, including
+56 and 52 inherited PTH-pad shorts. Starting from the same refilled input
+`657A45F4…` reproduced identical signals and GND boards and routing
+outcomes. The focused whole-pipeline run took 26.80 s, including KiCad,
+with router signals and GND times of 2.57 and 1.98 s. Artifacts for the
+experiments are under `build/tenfold-r5-focus`.
+
+Clang 23.1.5 trained the final source with `-TrainMixed -TrainFocused`.
+The training workload included N32 and the STM32/Hades phases in both
+ordinary and focused mode. The trained executable and a second build
+from frozen profile `AD34DC51…` both produced `066AA7E5…`.
+
+### Fifth-round interleaved timing
+
+| Fixed phase | Release median s | Round 4 median s | Focused median s | Paired speedup vs release | Paired speedup vs round 4 |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.492 | 0.288 | 0.118 | 4.107× | 2.449× |
+| STM32 GND | 0.732 | 0.402 | 0.212 | 3.483× | 1.909× |
+| Hades signals | 7.749 | 2.367 | 1.715 | 4.616× | 1.395× |
+| Hades GND | 7.209 | 3.322 | 1.752 | 4.158× | 1.833× |
+
+Across six cold-process rounds the median four-phase totals were 16.110,
+6.389 and 3.910 s respectively. The median paired speedup was **4.382×
+over release** (range 3.736–5.242×) and **1.659× over round 4** (range
+1.505–1.732×). Including process startup and I/O gave 4.257× and 1.636×.
+The tenfold budget for this comparison was 1.611 s. A diagnostic build
+and replay overlapped the beginning of this panel.
+
+In a four-round switch-only comparison on the same executable, enabling
+the option reduced the median total from 6.711 to 3.879 s, a paired
+1.728× speedup (range 1.676–1.806×). A separate four-round release
+confirmation measured 16.722 and 3.640 s, with paired speedups of
+4.818 / 5.135 / 4.079 / 4.457×, median **4.637×**. Including process
+startup and I/O gave 4.504×. A post-copy smoke run of the published
+binary reproduced the STM32 signals hash and its 5,602,051 focused
+field-work count.
+
+The opt-in benchmark requires the four board hashes, all routing and
+quality outcomes, and every work counter except `field_relaxations`.
+To reproduce the comparison in a fresh directory, run
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate r4 build/openpda-route-tenfold-r4.exe `
+  --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
+  --rounds 6 --out-dir build/round5-replay
+```

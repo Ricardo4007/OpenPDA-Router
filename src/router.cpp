@@ -2491,7 +2491,7 @@ struct JobField {
 static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> targets,
                            std::span<const std::int32_t> ordered_sources, std::uint32_t* dist,
                            bool use_gpu, FieldStats& stats, std::int32_t& cell,
-                           std::uint32_t& distance) {
+                           std::uint32_t& distance, bool focused = false) {
   double proof_ms = 0;
   if (!use_gpu) {
     const auto start = Clock::now();
@@ -2515,7 +2515,8 @@ static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> 
       return;
     }
   }
-  compute_field(spec, targets, dist, use_gpu, &stats);
+  if (focused && !use_gpu) compute_trace_field_cpu(spec, targets, dist, stats);
+  else compute_field(spec, targets, dist, use_gpu, &stats);
   stats.ms += proof_ms;
   for (const auto c : ordered_sources) {
     if (dist[c] < distance) {
@@ -4032,7 +4033,8 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         }
       }
       FieldStats fs;
-      compute_field(sp, tgt, ldist.data(), options.use_gpu, &fs);
+      if (options.focused_field && !options.use_gpu) compute_trace_field_cpu(sp, tgt, ldist.data(), fs);
+      else compute_field(sp, tgt, ldist.data(), options.use_gpu, &fs);
       ++stats.fields;
       stats.field_relaxations += fs.relaxations;
       stats.field_seconds += fs.ms / 1000.0;
@@ -4898,7 +4900,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             if (level == 2 && level2_covered) break;  // level-1 window covered the board
 
             pick_in_window(spec, target_cells, source_cells, dist.data(), options.use_gpu,
-                           fstats, best_cell, best_d);
+                           fstats, best_cell, best_d, options.focused_field);
             if (options.verbose)
               log("    field: level " + std::to_string(level) + ", " +
                   std::string(fstats.backend) + ", " + std::to_string(fstats.relaxations) +

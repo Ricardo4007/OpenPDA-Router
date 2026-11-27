@@ -29,11 +29,13 @@ def comparable(report):
     return result
 
 
-def route(exe, phase, source, directory):
+def route(exe, phase, source, directory, focused=False):
     board, scope = phase.split("_")
     target = directory / f"{phase}.kicad_pcb"
     report = directory / f"{phase}.json"
     flags = []
+    if focused:
+        flags.append("--focused-field")
     if board == "hades":
         if scope == "signals":
             flags += ["--net-order", ",".join(hades.ORDER), "--no-rip"]
@@ -48,7 +50,7 @@ def route(exe, phase, source, directory):
     return target, info, elapsed
 
 
-def benchmark(binaries, out, rounds):
+def benchmark(binaries, out, rounds, focused_candidates=()):
     for path, expected in INPUTS.items():
         if sha256(path) != expected:
             raise ValueError(f"Unexpected fixture SHA-256 for {path}")
@@ -71,6 +73,7 @@ def benchmark(binaries, out, rounds):
         "binaries": {k: {"path": str(p), "sha256": sha256(p)} for k, p in binaries.items()},
         "input_sha256": {k: sha256(p) for k, p in seeds.items()},
         "reference_sha256": {p: pair[0] for p, pair in expected.items()},
+        "focused_candidates": sorted(focused_candidates),
     }
     (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     samples = []
@@ -85,15 +88,19 @@ def benchmark(binaries, out, rounds):
                 for name in order:
                     directory = out / f"round-{index + 1}" / name
                     directory.mkdir(parents=True, exist_ok=True)
-                    target, report, process_s = route(binaries[name], phase, seeds[phase], directory)
+                    focused = name in focused_candidates
+                    target, report, process_s = route(binaries[name], phase, seeds[phase], directory, focused)
                     wanted_hash, wanted = expected[phase]
                     actual = comparable(report)
                     differences = sorted(k for k in wanted.keys() | actual.keys()
                                          if wanted.get(k) != actual.get(k))
+                    if focused and "field_relaxations" in differences:
+                        differences.remove("field_relaxations")
                     actual_hash = sha256(target)
                     sample = {"round": index + 1, "phase": phase, "candidate": name,
                               "router_s": report["seconds"], "process_s": process_s,
                               "field_worker_s": report["field_seconds"], "sha256": actual_hash,
+                              "field_relaxations": report["field_relaxations"],
                               "mismatched_report_keys": differences}
                     samples.append(sample)
                     stream.write(json.dumps(sample) + "\n")
@@ -133,6 +140,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", type=Path, default=DEFAULT_ROUTER)
     ap.add_argument("--candidate", nargs=2, action="append", required=True, metavar=("NAME", "EXE"))
+    ap.add_argument("--focused-candidate", action="append", default=[], metavar="NAME",
+                    help="enable --focused-field for this candidate and compare all outcome counters")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--rounds", default=3, type=int)
     args = ap.parse_args()
@@ -146,7 +155,9 @@ def main():
     for path in binaries.values():
         if not path.is_file():
             ap.error(f"missing executable {path}")
-    results = benchmark(binaries, args.out_dir.resolve(), args.rounds)
+    if set(args.focused_candidate) - (binaries.keys() - {"baseline"}):
+        ap.error("--focused-candidate must name an existing --candidate")
+    results = benchmark(binaries, args.out_dir.resolve(), args.rounds, args.focused_candidate)
     for name, data in results.items():
         print(f"{name}: {data['median_total_speedup']:.3f}x four-phase median paired speedup")
 

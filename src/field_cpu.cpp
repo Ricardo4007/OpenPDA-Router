@@ -1281,6 +1281,90 @@ std::size_t g_gpu_min_area = 5'000'000;
 void set_gpu_min_area(std::size_t cells) { g_gpu_min_area = cells; }
 std::size_t gpu_min_area() { return g_gpu_min_area; }
 
+void compute_trace_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targets,
+                             std::uint32_t* dist, FieldStats& stats) {
+  const auto start = Clock::now();
+  if (!spec.grid || spec.grid->cell <= 0 || spec.grid->cells.empty()) {
+    compute_field(spec, targets, dist, false, &stats);
+    return;
+  }
+  const Grid& grid = *spec.grid;
+  // Bound speculative work. The cell limit also keeps grid-coordinate sums
+  // in int range when expanding a rectangle by a finite price divided by ten.
+  if (!spec.diagnostics && !spec.sources.empty() && targets.size() >= 16 &&
+      spec.layer_costs == kUnitLayerCosts && grid.cells.size() <= kMaxPreparedCells) {
+    const FieldWindow window = field_window(grid, spec);
+    FieldWindow source{window.x1, window.y1, window.x0, window.y0};
+    bool inside = true;
+    for (auto cell : spec.sources) {
+      if (cell < 0 || static_cast<std::size_t>(cell) >= grid.cells.size()) {
+        inside = false;
+        break;
+      }
+      const int xy = cell % grid.N, y = xy / grid.W, x = xy % grid.W;
+      if (x < window.x0 || x > window.x1 || y < window.y0 || y > window.y1) {
+        inside = false;
+        break;
+      }
+      source.x0 = std::min(source.x0, x);
+      source.y0 = std::min(source.y0, y);
+      source.x1 = std::max(source.x1, x);
+      source.y1 = std::max(source.y1, y);
+    }
+    const auto area = [](FieldWindow w) { return std::int64_t{w.x1 - w.x0 + 1} * (w.y1 - w.y0 + 1); };
+    std::vector<std::int32_t> seeds;
+    int radius = 40;
+    for (int attempt = 0; inside && attempt < 3; ++attempt) {
+      const FieldWindow crop{std::max(window.x0, source.x0 - radius),
+                             std::max(window.y0, source.y0 - radius),
+                             std::min(window.x1, source.x1 + radius),
+                             std::min(window.y1, source.y1 + radius)};
+      if (area(crop) * 2 >= area(window)) break;
+      seeds.clear();
+      const int first = crop.y0 * grid.W + crop.x0, last = crop.y1 * grid.W + crop.x1;
+      try {
+        for (const int target : targets) {
+          if (target < 0 || static_cast<std::size_t>(target) >= grid.cells.size()) continue;
+          const int xy = target % grid.N;
+          if (xy < first || xy > last) continue;
+          const int x = xy % grid.W;
+          if (x >= crop.x0 && x <= crop.x1) seeds.push_back(target);
+        }
+      } catch (const std::bad_alloc&) {
+        break;
+      }
+      if (!seeds.empty()) {
+        auto local = spec;
+        local.window = Rect{crop.x0 * grid.cell, crop.y0 * grid.cell,
+                            crop.x1 * grid.cell, crop.y1 * grid.cell};
+        FieldStats trial;
+        compute_field_cpu(local, seeds, dist, &trial);
+        const auto work = stats.relaxations + trial.relaxations;
+        // Every path touching an omitted cell must make at least radius+1
+        // planar moves from any source. A strict inequality preserves all
+        // equally cheap sources and every equal-cost predecessor for traceback.
+        if (trial.early_stopped) {
+          const auto price_radius = static_cast<int>(trial.stop_distance / kCostStraight);
+          if (price_radius <= radius) {
+            stats = trial;
+            stats.relaxations = work;
+            stats.ms = ms_since(start);
+            return;
+          }
+          stats.relaxations = work;
+          radius = price_radius;
+          continue;
+        }
+        stats.relaxations = work;
+      }
+      // Saturate at the board extent before multiplying a price-derived radius.
+      radius = std::min(radius, std::max(grid.W, grid.H)) * 3;
+    }
+  }
+  compute_field(spec, targets, dist, false, &stats);
+  stats.ms = ms_since(start);
+}
+
 void compute_field(const FieldSpec& spec, std::span<const std::int32_t> targets,
                    std::uint32_t* dist, bool use_gpu, FieldStats* stats) {
   const std::size_t cells_guard =

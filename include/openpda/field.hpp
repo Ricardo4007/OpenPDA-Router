@@ -139,6 +139,13 @@ struct UnreachableWindow {
 void compute_field(const FieldSpec& spec, std::span<const std::int32_t> targets,
                    std::uint32_t* dist, bool use_gpu, FieldStats* stats);
 
+/// Compute a field for immediate cheapest-source selection and traceback on an
+/// immutable CPU grid. All optimal routes are represented. Labels away from
+/// those routes may differ from compute_field. An inconclusive focused search
+/// executes the ordinary field, including its exhaustion and seal checks.
+void compute_trace_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targets,
+                             std::uint32_t* dist, FieldStats& stats);
+
 /// Smallest window (in grid cells, both layers) worth a GPU trip.  Below
 /// this the ~4.5 ms launch+sync dominates: measured 4.8 ms for 199
 /// relaxations on the GPU against 0.6 ms on the CPU, while a 5.2 M-cell

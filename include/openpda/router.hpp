@@ -43,6 +43,7 @@ struct RouteOptions {
   /// the pass loop has stalled.  Closes short leftovers the guard could
   /// not accept as a commit.
   bool stitch = true;
+  bool focused_field = false;  ///< Certify smaller CPU windows for immediate traceback.
   bool stitch_source_proof = false;
   /// Remove dangling stubs and idle vias after the passes.  Connectivity
   /// neutral by construction, but a bug here silently costs connections, so it

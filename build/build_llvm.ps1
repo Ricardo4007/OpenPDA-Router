@@ -8,6 +8,7 @@
 #
 # PGO training uses STM32 and Hades by default. -TrainN32 selects the N32
 # functional workload. -TrainMixed includes both workloads in one profile.
+# -TrainFocused includes the benchmark phases in both normal and focused mode.
 #
 # Uses the Visual Studio BuildTools C++ headers/libs and the Windows SDK, then
 # clang-cl + lld-link.  Stage 1 is instrumented, stage 2 is profile-use with LTO.
@@ -21,6 +22,7 @@ param(
   [string]$ObjDir = "build_llvm",
   [string]$Profile = "",
   [switch]$TrainN32,
+  [switch]$TrainFocused,
   [switch]$TrainMixed,
   [switch]$SkipPgo,
   [string]$Cpu = "",
@@ -115,7 +117,7 @@ if ($TrainN32 -or $TrainMixed) {
   & $n32Python (Join-Path $root "bench/train_n32_pgo.py") $gen (Join-Path $obj "n32_training")
   if ($LASTEXITCODE -ne 0) { throw "N32 PGO workload failed: $LASTEXITCODE" }
 }
-if (-not $TrainN32 -or $TrainMixed) {
+if (-not $TrainN32 -or $TrainMixed -or $TrainFocused) {
 # Train on the two pinned benchmark boards, not %TEMP% copies.  The budgets are
 # deliberately generous: an instrumented run is ~7x slower, and a budget that
 # cuts a training run short makes the profile (and the PGO code layout) depend
@@ -147,6 +149,11 @@ $train += ,(@("--board", "$tmp/hades_s.kicad_pcb", "--output", "$tmp/hades_g.kic
 $train += ,(@("--board", $stm_board, "--output", "$tmp/r.kicad_pcb", "--phase", "signals",
     "--nets", "+3.3V", "--region", "RECT:0,0,40,30", "--direction", "0,90,180,270",
     "--report", "$tmp/r.json", "--time-budget", "60", "--threads", "1", "--no-rip"))
+# Exercise both the normal and focused CPU paths on the same four phases.
+if ($TrainFocused) {
+  $focused = foreach ($run in $train[0..3]) { ,($run + @("--focused-field")) }
+  $train += $focused
+}
 foreach ($run in $train) {
   & $gen @run | Out-Null
   if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { throw "training run failed: $LASTEXITCODE" }

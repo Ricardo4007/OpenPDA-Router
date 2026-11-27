@@ -1123,6 +1123,51 @@ void test_large_field_handoff() {
   }
 }
 
+void test_focused_field_certificate() {
+  Grid grid = make_grid(32 * NM_PER_MM, 22 * NM_PER_MM, 100'000, Rules{}, 2);
+  std::ranges::fill(grid.cells, 0u);
+  std::ranges::fill(grid.via_ok, 1);
+  std::ranges::fill(grid.via_ok_fixed, 1);
+  const int source = grid.idx(0, 120, 100);
+  const std::array<int, 1> sources{source};
+  const int via_target = grid.idx(1, 120, 100);
+  std::vector<int> targets{via_target, source + 41};
+  for (int x = 4; x < 300; x += 10) targets.push_back(grid.idx(0, x, 205));
+  FieldSpec spec;
+  spec.grid = &grid;
+  spec.net = 1;
+  spec.sources = sources;
+  std::vector<std::uint32_t> local(grid.cells.size()), reference(grid.cells.size());
+  // The first trial extends 40 cells. A price of 410 ties a target just
+  // outside it, and a price of 600 loses to that target. Both must widen.
+  for (unsigned via_price : {90u, 410u, 600u}) {
+    spec.via_cost = via_price;
+    FieldStats a, b;
+    compute_trace_field_cpu(spec, targets, local.data(), a);
+    compute_field(spec, targets, reference.data(), false, &b);
+    check(a.early_stopped && a.stop_distance == b.stop_distance &&
+          local[source] == std::min(via_price, 410u) && local[via_target] == 0,
+          "focused field preserves the winning source price");
+    if (via_price >= 410) {
+      bool same = true;
+      for (int dx = 0; dx <= 41; ++dx) same &= local[source + dx] == reference[source + dx];
+      check(same, "focused field retains a cheaper or tied path beyond the first crop");
+    } else {
+      check(a.relaxations < b.relaxations, "a certified local route skips distant target fronts");
+    }
+  }
+  // Neither the local probe nor its fallback may seed targets
+  // outside the caller's clipped window (the via target is on a blocked layer).
+  spec.allowed_layers = 1;
+  spec.window = Rect{8 * NM_PER_MM, 6 * NM_PER_MM, 16 * NM_PER_MM, 14 * NM_PER_MM};
+  FieldStats a, b;
+  compute_trace_field_cpu(spec, targets, local.data(), a);
+  compute_field(spec, targets, reference.data(), false, &b);
+  check(local == reference && !a.early_stopped && a.exhausted == b.exhausted &&
+        a.sealed == b.sealed && a.touches_artificial_edge == b.touches_artificial_edge,
+        "failed focused search preserves the ordinary field and seal");
+}
+
 void test_first_via_offer() {
   Grid g = make_grid(12 * NM_PER_MM, 10 * NM_PER_MM, 100'000, Rules{}, 4);
   std::ranges::fill(g.cells, 0u);
@@ -1538,6 +1583,7 @@ int main() {
   test_equal_price_frontier();
   test_field_heap_reuse_is_transparent();
   test_large_field_handoff();
+  test_focused_field_certificate();
   test_first_via_offer();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();

@@ -47,6 +47,13 @@ costs include finding invalid labels, scanning the effective graph, and
 reproducing tentative labels just beyond the early-stop distance. The
 measured breakdown is in the [fourth-round log](PERF_TUNING_LOG.md#tenfold-exploration-fourth-round-2026-11-27).
 
+Round five adds an opt-in CPU search, `--focused-field`, under the owner's
+quality gate. A lower bound on the cost of leaving a smaller window
+certifies the result before traceback. The benchmark requires identical
+board bytes, opens and routing outcomes. The focused mode records its
+actual settled-cell count; default-mode comparisons still require all
+non-timing fields to match. [Fifth-round data](PERF_TUNING_LOG.md#tenfold-exploration-fifth-round-2026-11-27)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery
