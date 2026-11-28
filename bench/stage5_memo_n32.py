@@ -7,6 +7,7 @@ import shutil
 import sys
 from types import SimpleNamespace
 
+from perf_bench import kicad_home
 from routing_genetic import search
 from stage5_n32 import (
     ADC, COPPER, NPTH, PATHS, ROOT, RULES, copy_project, drc, isolation, load, net_of, require,
@@ -147,9 +148,10 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--router", type=Path, default=ROOT / "build/openpda-route.exe")
-    parser.add_argument("--kicad", type=Path, default=Path("D:/ProgramFiles/KiCad10/bin/kicad-cli.exe"))
+    parser.add_argument("--kicad", type=Path)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
+    args.kicad = args.kicad or kicad_home() / "bin/kicad-cli.exe"
     args.router, args.out_dir = args.router.resolve(), args.out_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=False)
     args.project = ROOT / "tests/n32/N32-Control-RevF"

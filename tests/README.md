@@ -84,6 +84,9 @@ Stage 5 uses the local N32 Layout copy at
 explicitly. The revision directory includes the board, project rules,
 schematic and local libraries. The `tests/n32/` tree stays local.
 
+The N32 scripts use `KICAD_HOME` or a detected Windows KiCad installation.
+The main and topology replays accept `--kicad-home`; the closeout, memo and
+genetic tools accept `--kicad` pointing to `kicad-cli.exe`.
 Run the N32 integration gate in a new scratch output directory:
 
 ```powershell

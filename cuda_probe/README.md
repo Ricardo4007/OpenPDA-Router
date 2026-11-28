@@ -13,24 +13,24 @@ The router embeds `src/field_cubin.inc` (tracked), not these files.
 `build/sync_cubin.py` regenerates the include from `field_kernels.cubin` and
 keeps the kernel string, `kCubinSourceHash` and the compute-capability
 constants in `src/field_gpu.cpp` in sync.  At runtime the blob is used only
-when the device matches `kCubinCcMajor`/`kCubinCcMinor`; every other GPU goes
-through NVRTC with the same kernel text.
+when the source hash and device compute capability match. The GPU backend
+loads the driver and NVRTC DLLs at initialization. A matching cubin saves
+the runtime compilation step.
 
 ## Rebuild
 
 For the reference GPU (compute 8.9) and a consistency check:
 
 ```powershell
-pwsh -File build/build_cubin.ps1
+python build/sync_cubin.py --arch sm_89
 python build/sync_cubin.py --check
 ```
 
-For another GPU family, build and embed in two steps (see `README.md`,
-"GPU / CUDA"):
+For another GPU family, rebuild, embed and check the requested target:
 
 ```powershell
-pwsh -File build/build_cubin.ps1 -CudaArch sm_86
 python build/sync_cubin.py --arch sm_86
+python build/sync_cubin.py --check --arch sm_86
 ```
 
 `build_cubin.ps1` needs nvcc and the MSVC/SDK paths; `-CudaRoot`,

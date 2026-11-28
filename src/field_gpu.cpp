@@ -39,9 +39,8 @@
 
 namespace openpda {
 
-// SASS compiled ahead of time by nvcc (`tools/gen_cubin.ps1`).
-// Loading it costs ~0.06 ms against 11-89 ms of NVRTC, and the shipped
-// exe no longer needs nvrtc64_*.dll at all when the blob applies.
+// SASS compiled ahead of time by nvcc via build/sync_cubin.py.
+// On a matching device the embedded image saves the NVRTC compilation step.
 #include "field_cubin.inc"
 
 namespace {
@@ -592,7 +591,7 @@ namespace {
   return h;
 }
 
-constexpr std::uint64_t kCubinSourceHash = 0x496F6BA6E7A7EDA9ull;
+constexpr std::uint64_t kCubinSourceHash = 0x7AA2AB071946922Dull;
 constexpr int kCubinCcMajor = 8;
 constexpr int kCubinCcMinor = 9;
 

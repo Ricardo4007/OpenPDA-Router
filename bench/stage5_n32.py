@@ -13,6 +13,9 @@ import subprocess
 import time
 import uuid
 
+from perf_bench import kicad_home
+
+
 ROOT = Path(__file__).resolve().parents[1]
 COPPER = re.compile(rb"^\t\((segment|via)\r?\n.*?^\t\)", re.M | re.S)
 FILL = re.compile(rb"^\t\t\(filled_polygon\r?\n.*?^\t\t\)\r?\n", re.M | re.S)
@@ -436,11 +439,11 @@ def main():
     parser.add_argument("--project", type=Path, default=ROOT / "tests/n32/N32-Control-RevF")
     parser.add_argument("--rev-d", type=Path, default=ROOT / "tests/n32/N32-Control-RevD")
     parser.add_argument("--router", type=Path, default=ROOT / "build/openpda-route.exe")
-    parser.add_argument("--kicad-home", type=Path, default=Path(os.environ.get("KICAD_HOME", "D:/ProgramFiles/KiCad10")))
+    parser.add_argument("--kicad-home", type=Path)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
     args.project, args.rev_d, args.router = (p.resolve() for p in (args.project, args.rev_d, args.router))
-    args.kicad = args.kicad_home.resolve() / "bin/kicad-cli.exe"
+    args.kicad = (args.kicad_home or kicad_home()).resolve() / "bin/kicad-cli.exe"
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     source = args.project / "N32-Control.kicad_pcb"

@@ -65,7 +65,7 @@ def main() -> int:
                     os.environ.get("CUDA_PATH"),
                     help="CUDA toolkit root; default OPENPDA_CUDA_ROOT/CUDA_PATH")
     ap.add_argument("--check", action="store_true",
-                    help="report drift only, do not rebuild or write")
+                    help="verify source, hash and target without rebuilding; exit 1 on drift")
     args = ap.parse_args()
 
     maj, minor = arch_to_cc(args.arch)
@@ -76,16 +76,21 @@ def main() -> int:
         return 1
     body = m.group(1)
     constant = re.search(r"kCubinSourceHash = 0x([0-9A-Fa-f]+)ull", src)
-    print(f"embedded {len(body)} bytes, hash {fnv1a64(body.encode()):#x}, "
+    source_hash = fnv1a64(body.encode("utf-8"))
+    print(f"embedded {len(body.encode('utf-8'))} bytes, hash {source_hash:#x}, "
           f"constant {constant.group(1) if constant else '?'}")
     cu = CU.read_text(encoding="utf-8")
     print("string == .cu:", body == cu)
     print(f"cubin target: {args.arch} (compute {maj}.{minor})")
     if args.check:
-        cc = re.search(r"kCubinCcMajor = (\d+);\s*\n\s*kCubinCcMinor = (\d+);", src)
-        if cc:
-            print(f"constant cc: {cc.group(1)}.{cc.group(2)}")
-        return 0
+        cc_major = re.search(r"kCubinCcMajor = (\d+);", src)
+        cc_minor = re.search(r"kCubinCcMinor = (\d+);", src)
+        if not constant or not cc_major or not cc_minor:
+            print("missing cubin source hash or compute capability")
+            return 1
+        recorded = (int(cc_major.group(1)), int(cc_minor.group(1)))
+        print(f"constant cc: {recorded[0]}.{recorded[1]}")
+        return 0 if body == cu and source_hash == int(constant.group(1), 16) and recorded == (maj, minor) else 1
 
     # 1) rebuild the cubin for the requested architecture first: if nvcc fails,
     #    src/ is left untouched.

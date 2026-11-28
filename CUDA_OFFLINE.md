@@ -3,17 +3,17 @@
 > **Historical note (2026-11-19).**  The MinGW build is retired; the supported
 > build is Clang 23.1.5 `clang-cl`.  The embedded-cubin mechanism is still used
 > by the current binary, but the linking/toolchain notes below describe the
-> historical MinGW setup.  `field_kernels.cu`, the cubin and
-> `kCubinSourceHash` are unchanged.
+> historical MinGW setup. The current Clang rebuild commands are in
+> [the kernel directory](cuda_probe/README.md#rebuild).
 >
 > **2026-11-23.**  The cubin is rebuilt by `build/build_cubin.ps1`, which
 > discovers nvcc/MSVC/SDK and takes `-CudaArch` (default `sm_89`);
 > `build/sync_cubin.py --arch <sm_XX>` also writes the arch into
 > `kCubinCcMajor`/`kCubinCcMinor` and regenerates the include.  Only `sm_89`
 > has ever been executed here: on any other compute capability the router
-> ignores the blob and falls back to NVRTC, so the "no CUDA DLLs needed"
-> property holds only for the embedded architecture.  Section 1 is still the
-> reference for what the script does under the hood.
+> ignores the blob and falls back to NVRTC. The current router loads both
+> the CUDA driver and NVRTC DLLs at GPU initialization, including when the
+> cubin matches. The driver-only measurement below used a separate probe.
 
 Status: **works**. A cubin compiled ahead of time by `nvcc` can be embedded as a
 byte array in the single static `openpda-route.exe`, loaded with

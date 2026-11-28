@@ -2,10 +2,10 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
 
+from perf_bench import kicad_home
 from stage5_n32 import (
     COPPER, NPTH, ROOT, RULES, by_uuid, copy_project, drc, load, net_of, require, run, sha,
 )
@@ -77,12 +77,11 @@ def check_priority(args, out, project, seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--router", type=Path, default=ROOT / "build/openpda-route.exe")
-    parser.add_argument("--kicad-home", type=Path,
-                        default=Path(os.environ.get("KICAD_HOME", "D:/ProgramFiles/KiCad10")))
+    parser.add_argument("--kicad-home", type=Path)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
     args.router = args.router.resolve()
-    args.kicad = args.kicad_home.resolve() / "bin/kicad-cli.exe"
+    args.kicad = (args.kicad_home or kicad_home()).resolve() / "bin/kicad-cli.exe"
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
     rev_f = ROOT / "tests/n32/N32-Control-RevF"

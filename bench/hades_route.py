@@ -33,10 +33,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from perf_bench import kicad_home
+
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROUTER = ROOT / "build/openpda-route.exe"
-KICAD_CLI = Path(r"D:\ProgramFiles\KiCad10\bin\kicad-cli.exe")
-KICAD_PYTHON = KICAD_CLI.with_name("python.exe")
 
 # Purpose order.  Names are the schematic names; nets not listed keep the
 # router's difficulty order after these.
@@ -101,7 +102,7 @@ def drc(out_dir: Path, board: Path, tag: str) -> tuple[dict, Path]:
     run([sys.executable, ROOT / "bench/make_project.py",
          "--output", pc.with_suffix(".kicad_pro")])
     report = work / f"{tag}.json"
-    run([KICAD_CLI, "pcb", "drc", "--refill-zones", "--save-board",
+    run([kicad_home() / "bin/kicad-cli.exe", "pcb", "drc", "--refill-zones", "--save-board",
          "--format", "json", "--output", report, pc])
     if not report.is_file():
         raise SystemExit(f"kicad-cli did not write {report}")
@@ -147,7 +148,7 @@ def main() -> int:
         # Python script can block on a legacy-zone dialog on some machines.
         run([sys.executable, ROOT / "bench/make_project.py",
              "--output", stripped.with_suffix(".kicad_pro")])
-        run([KICAD_CLI, "pcb", "drc", "--refill-zones", "--save-board",
+        run([kicad_home() / "bin/kicad-cli.exe", "pcb", "drc", "--refill-zones", "--save-board",
              "--format", "json", "--output", out / "refill_drc.json", stripped])
 
     fan = [] if args.no_fanout else FANOUT

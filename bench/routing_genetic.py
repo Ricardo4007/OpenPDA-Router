@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import shutil
 
+from perf_bench import kicad_home
 from stage5_n32 import NPTH, ROOT, RULES, by_uuid, copy_project, drc, load, net_of, run, sha
 
 
@@ -207,12 +208,13 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--project", type=Path, default=ROOT / "tests/n32/N32-Control-RevF")
     parser.add_argument("--router", type=Path, default=ROOT / "build/openpda-route.exe")
-    parser.add_argument("--kicad", type=Path, default=Path("D:/ProgramFiles/KiCad10/bin/kicad-cli.exe"))
+    parser.add_argument("--kicad", type=Path)
     parser.add_argument("--seed", type=int, default=37)
     parser.add_argument("--population", type=int, default=6)
     parser.add_argument("--generations", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=5)
     args = parser.parse_args()
+    args.kicad = args.kicad or kicad_home() / "bin/kicad-cli.exe"
     if not (2 <= args.population <= 32 and 1 <= args.generations <= 30 and 0 < args.seconds <= 45):
         parser.error("invalid population, generation count or per-trial seconds")
     args.out_dir.mkdir(parents=True, exist_ok=False)
