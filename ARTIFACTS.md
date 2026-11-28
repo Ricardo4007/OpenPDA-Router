@@ -1,6 +1,6 @@
 # Router artifact manifest
 
-Updated 2026-11-27. The executable, frozen profile and board fixtures are
+Updated 2026-11-28. The executable, frozen profile and board fixtures are
 local files. The manifest records the hashes used for this delivery.
 
 ## Tenfold research build
@@ -11,17 +11,17 @@ still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
 
 | Research artifact | SHA-256 |
 |---|---|
-| `build/openpda-route-tenfold.exe` | `066AA7E5F5CEE757ED3E7B89C04146047DE9EA9FF8D87830582A5D844748162B` |
-| `profiles/openpda-tenfold-r5-ad34dc517622.profdata` | `AD34DC517622D0FE81B00AD7571D47CF64CA9E901BBBACDC5AFD41CFFDE60A22` |
-| Working-tree native sources and headers | `EE484D8E3760158E5D47027D641CC1A54E026E226BA9DE5D4EA283C8E2434F2B` |
+| `build/openpda-route-tenfold.exe` | `CB0BFD3B0E78722CCB588D878EA4465BDAB1E9A396F918292B890BCD1E21C32F` |
+| `profiles/openpda-tenfold-r6-10d6262d8b04.profdata` | `10D6262D8B0406CC1D4FC824F342F82912BD34682833D917B4B422EA851594D4` |
+| Working-tree native sources and headers | `E4F547C10716BF48A7D6F358CC785B4A883A1D508DF30042EC6FBD1614A298B4` |
 
-Use `--focused-field` on the research binary to enable the certified source
+Use `--focused-field` on the research binary to enable the certified terminal
 windows. The experimental profile was trained on N32, STM32 and Hades with
 `-TrainMixed -TrainFocused`. The training build and a second build from the
 frozen profile produced the same binary. This command reproduces it.
 
 ```powershell
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r5-ad34dc517622.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r6-10d6262d8b04.profdata `
     -Out build/openpda-route-tenfold.exe -ObjDir build/tenfold-rebuild-obj
 ```
 
@@ -41,7 +41,11 @@ The fourth research build, from `dfce0a0`, is retained as
 `build/openpda-route-tenfold-r4.exe` (`A261A5DF4B657930A47800036CFDED018D8D3074EAD830E3BEE827E41E4A13DC`).
 Its frozen profile is `profiles/openpda-tenfold-r4-7169e4cf1c0f.profdata`
 (`7169E4CF1C0F128139348F2177DD3F9BDEE8A52752638232692B5000F24EC7A2`).
-The [fifth-round log](PERF_TUNING_LOG.md#tenfold-exploration-fifth-round-2026-11-27)
+The fifth research build, from `3d508ed`, is retained as
+`build/openpda-route-tenfold-r5.exe` (`066AA7E5F5CEE757ED3E7B89C04146047DE9EA9FF8D87830582A5D844748162B`).
+Its frozen profile is `profiles/openpda-tenfold-r5-ad34dc517622.profdata`
+(`AD34DC517622D0FE81B00AD7571D47CF64CA9E901BBBACDC5AFD41CFFDE60A22`).
+The [sixth-round log](PERF_TUNING_LOG.md#tenfold-exploration-sixth-round-2026-11-28)
 records the current comparisons, correctness checks and alternative prototypes.
 
 ## Current delivery

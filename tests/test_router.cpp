@@ -464,6 +464,17 @@ void test_counted_window_seal() {
           proof->touches_edge == touch && weighted.touches_artificial_edge == touch &&
           weighted.sealed == (inside && !touch), description);
   };
+  const auto clipped = spec.window;
+  spec.window = Rect{0, 0, (g.W - 1) * pitch, (g.H - 1) * pitch};
+  auto decision = count_unreachable_window(spec, targets, true);
+  check(decision && decision->settled == 0 && decision->terminals_inside && !decision->touches_edge,
+        "full-board focused exclusion proves failure without a weighted target field");
+  const std::array<int, 2> invalid{source[0], -1};
+  spec.sources = invalid;
+  decision = count_unreachable_window(spec, targets, true);
+  check(decision && !decision->terminals_inside, "an invalid source still prevents a full-board seal");
+  spec.sources = source;
+  spec.window = clipped;
   compare(true, true, "window flood reproduces the artificial-edge touch");
   cage(25, 18);
   compare(true, false, "window flood certifies an interior caged target");
@@ -1138,8 +1149,7 @@ void test_focused_field_certificate() {
   spec.net = 1;
   spec.sources = sources;
   std::vector<std::uint32_t> local(grid.cells.size()), reference(grid.cells.size());
-  // The first trial extends 40 cells. A price of 410 ties a target just
-  // outside it, and a price of 600 loses to that target. Both must widen.
+  // A 410-price via ties the target 41 cells away; a 600-price via loses.
   for (unsigned via_price : {90u, 410u, 600u}) {
     spec.via_cost = via_price;
     FieldStats a, b;
@@ -1151,7 +1161,7 @@ void test_focused_field_certificate() {
     if (via_price >= 410) {
       bool same = true;
       for (int dx = 0; dx <= 41; ++dx) same &= local[source + dx] == reference[source + dx];
-      check(same, "focused field retains a cheaper or tied path beyond the first crop");
+      check(same, "focused field retains a cheaper or tied planar path");
     } else {
       check(a.relaxations < b.relaxations, "a certified local route skips distant target fronts");
     }
@@ -1166,6 +1176,41 @@ void test_focused_field_certificate() {
   check(local == reference && !a.early_stopped && a.exhausted == b.exhausted &&
         a.sealed == b.sealed && a.touches_artificial_edge == b.touches_artificial_edge,
         "failed focused search preserves the ordinary field and seal");
+}
+
+void test_terminal_tile_field() {
+  constexpr nm pitch = 100'000;
+  Grid g = make_grid(40 * NM_PER_MM, 25 * NM_PER_MM, pitch, Rules{}, 2);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.window = Rect{3 * pitch, 2 * pitch, 391 * pitch, 240 * pitch};
+  // The offsets are at opposite ends of their tiles. Using the distance
+  // between tile origins directly overprices the 71-step diagonals.
+  const std::array<int, 2> sources{g.idx(0, 18, 17), g.idx(0, 322, 17)};
+  spec.sources = sources;
+  std::vector<int> targets{g.idx(0, 89, 88), g.idx(0, 251, 88),
+                           g.idx(1, 18, 17), g.idx(1, 322, 17)};
+  for (int x = 8; x < 380; x += 8) targets.push_back(g.idx(0, x, 232));
+  std::vector<unsigned> trial(g.cells.size()), reference(g.cells.size());
+  for (const unsigned via : {993u, 994u, 1000u}) {
+    spec.via_cost = via;
+    FieldStats a, b;
+    compute_trace_field_cpu(spec, targets, trial.data(), a);
+    compute_field(spec, targets, reference.data(), false, &b);
+    bool same = a.stop_distance == b.stop_distance && a.stop_distance == std::min(994u, via);
+    for (const int source : sources) same &= trial[source] == b.stop_distance;
+    if (via >= 994) {
+      for (int k = 0; k <= 71; ++k) {
+        for (int i : {sources[0] + k * (g.W + 1), sources[1] + k * (g.W - 1)})
+          same &= trial[i] == reference[i];
+      }
+    }
+    check(same, "terminal tile bounds preserve both source ties and optimal diagonal paths");
+  }
 }
 
 void test_first_via_offer() {
@@ -1584,6 +1629,7 @@ int main() {
   test_field_heap_reuse_is_transparent();
   test_large_field_handoff();
   test_focused_field_certificate();
+  test_terminal_tile_field();
   test_first_via_offer();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();

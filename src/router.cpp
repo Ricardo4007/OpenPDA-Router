@@ -2491,13 +2491,13 @@ struct JobField {
 static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> targets,
                            std::span<const std::int32_t> ordered_sources, std::uint32_t* dist,
                            bool use_gpu, FieldStats& stats, std::int32_t& cell,
-                           std::uint32_t& distance, bool focused = false) {
+                           std::uint32_t& distance, bool focused, bool precomputed = false) {
   double proof_ms = 0;
   if (!use_gpu) {
     const auto start = Clock::now();
     std::optional<UnreachableWindow> proof;
     try {
-      proof = count_unreachable_window(spec, targets);
+      proof = count_unreachable_window(spec, targets, focused);
     } catch (const std::bad_alloc&) {
       // The caller already owns the distance plane for the ordinary search.
     }
@@ -2515,7 +2515,7 @@ static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> 
       return;
     }
   }
-  if (focused && !use_gpu) compute_trace_field_cpu(spec, targets, dist, stats);
+  if (focused && !precomputed && !use_gpu) compute_trace_field_cpu(spec, targets, dist, stats);
   else compute_field(spec, targets, dist, use_gpu, &stats);
   stats.ms += proof_ms;
   for (const auto c : ordered_sources) {
@@ -2528,7 +2528,7 @@ static void pick_in_window(const FieldSpec& spec, std::span<const std::int32_t> 
 
 /// Run the escalation ladder for one job in its private buffer.
 void compute_job_field(const Board& board, const NetJob& job,
-                       bool use_gpu, JobField& out) {
+                       bool use_gpu, bool focused, JobField& out) {
   FieldSpec spec = job.spec;
   spec.sources = std::span<const std::int32_t>(job.sources);
   out.cell = -1;
@@ -2555,7 +2555,7 @@ void compute_job_field(const Board& board, const NetJob& job,
 
     FieldStats fs;
     pick_in_window(spec, job.targets, job.sources, out.dist.data(), use_gpu, fs,
-                   out.cell, out.d);
+                   out.cell, out.d, focused, true);
     ++out.fields;
     out.relaxations += fs.relaxations;
     out.ms += fs.ms;
@@ -4663,7 +4663,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
                            dirs_for(batch[k])))
             continue;
           out[k].dist.reset(plane_cells);
-          compute_job_field(board, jobs[k], use_gpu_field, out[k]);
+          compute_job_field(board, jobs[k], use_gpu_field, options.focused_field, out[k]);
           ok[k] = 1;
         }
       };

@@ -54,6 +54,12 @@ board bytes, opens and routing outcomes. The focused mode records its
 actual settled-cell count; default-mode comparisons still require all
 non-timing fields to match. [Fifth-round data](PERF_TUNING_LOG.md#tenfold-exploration-fifth-round-2026-11-27)
 
+Round six extends the focused search to widely distributed terminal sets.
+It uses tile-distance lower bounds from both ends and verifies the price
+of every way to leave the trial. A separate full-board exclusion proof
+avoids constructing the target field for a small disconnected source
+component. [Sixth-round data](PERF_TUNING_LOG.md#tenfold-exploration-sixth-round-2026-11-28)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

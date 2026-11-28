@@ -626,7 +626,20 @@ std::optional<std::uint64_t> count_unreachable_repair_field(
 }
 
 std::optional<UnreachableWindow> count_unreachable_window(
-    const FieldSpec& spec, std::span<const std::int32_t> targets) {
+    const FieldSpec& spec, std::span<const std::int32_t> targets, bool focused) {
+  if (focused && !spec.diagnostics && !spec.sources.empty() && spec.sources.size() <= 1024) {
+    const Grid& grid = *spec.grid;
+    const auto window = field_window(grid, spec);
+    if (window.x0 == 0 && window.y0 == 0 && window.x1 == grid.W - 1 && window.y1 == grid.H - 1) {
+      // With no artificial edge the source-side exclusion already determines
+      // the complete seal verdict. No weighted target cells were settled.
+      if (!source_component_excludes_targets(spec, targets, 1024)) return std::nullopt;
+      const bool inside = std::ranges::all_of(spec.sources, [&](int cell) {
+        return cell >= 0 && static_cast<std::size_t>(cell) < grid.cells.size();
+      });
+      return UnreachableWindow{0, inside, false};
+    }
+  }
   // Bound the speculative work on reachable main-pass fields. Larger source
   // lists and small target lists go straight to the ordinary field.
   if (spec.sources.size() > 512 || targets.size() < 256) return std::nullopt;
@@ -1281,84 +1294,155 @@ std::size_t g_gpu_min_area = 5'000'000;
 void set_gpu_min_area(std::size_t cells) { g_gpu_min_area = cells; }
 std::size_t gpu_min_area() { return g_gpu_min_area; }
 
+namespace {
+
+// Octile distance in an unobstructed grid of tile origins. Padding avoids
+// special cases at the four edges in both sweeps.
+constexpr int kTraceTile = 16;
+constexpr int kNoTerminal = INT32_MAX / 4;
+
+void terminal_lower_bounds(std::vector<int>& price, int stride, int rows) {
+  const int columns = stride - 2;
+  for (int y = 1; y <= rows; ++y) {
+    for (int x = 1; x <= columns; ++x) {
+      const int i = y * stride + x;
+      price[i] = std::min({price[i], price[i - 1] + 10, price[i - stride] + 10,
+                           std::min(price[i - stride - 1], price[i - stride + 1]) + 14});
+    }
+  }
+  for (int y = rows; y >= 1; --y) {
+    for (int x = columns; x >= 1; --x) {
+      const int i = y * stride + x;
+      price[i] = std::min({price[i], price[i + 1] + 10, price[i + stride] + 10,
+                           std::min(price[i + stride - 1], price[i + stride + 1]) + 14});
+    }
+  }
+  // Moving both endpoints from their tile origins to actual cells can
+  // shorten their relative displacement by at most one tile diagonal.
+  for (int& v : price) {
+    if (v != kNoTerminal) v = std::max(0, v * kTraceTile - 14 * (kTraceTile - 1));
+  }
+}
+
+bool try_terminal_window(const FieldSpec& spec, std::span<const std::int32_t> targets,
+                         std::uint32_t* dist, FieldStats& stats) {
+  const Grid& grid = *spec.grid;
+  const FieldWindow window = field_window(grid, spec);
+  const int columns = (window.x1 - window.x0) / kTraceTile + 1;
+  const int rows = (window.y1 - window.y0) / kTraceTile + 1;
+  const int stride = columns + 2;
+  const int words = stride * (rows + 2);
+  // Bound reusable scratch in a worker, including both target index lists.
+  if (columns * rows < 32 || words > 262'144 || targets.size() > 524'288) return false;
+  thread_local std::vector<int> from_source, from_target, target_tiles, seeds;
+  from_source.assign(words, kNoTerminal);
+  from_target.assign(words, kNoTerminal);
+  target_tiles.clear();
+  target_tiles.reserve(targets.size());
+  const auto by_layer = make_fast_div(grid.N, grid.cells.size() - 1);
+  const auto by_width = make_fast_div(grid.W, grid.N - 1);
+  const auto tile_of = [&](int cell) {
+    if (cell < 0 || static_cast<std::size_t>(cell) >= grid.cells.size()) return -1;
+    const int xy = cell - static_cast<int>(fast_div(by_layer, cell)) * grid.N;
+    const int y = static_cast<int>(fast_div(by_width, xy)), x = xy - y * grid.W;
+    if (x < window.x0 || x > window.x1 || y < window.y0 || y > window.y1) return -1;
+    return ((y - window.y0) / kTraceTile + 1) * stride + (x - window.x0) / kTraceTile + 1;
+  };
+  bool have_source = false;
+  for (const int cell : spec.sources) {
+    const int tile = tile_of(cell);
+    if (tile >= 0) {
+      from_source[tile] = 0;
+      have_source = true;
+    }
+  }
+  if (!have_source) return false;
+  terminal_lower_bounds(from_source, stride, rows);
+  int nearest = kNoTerminal;
+  for (const int cell : targets) {
+    const int tile = tile_of(cell);
+    target_tiles.push_back(tile);
+    if (tile >= 0) {
+      from_target[tile] = 0;
+      nearest = std::min(nearest, from_source[tile]);
+    }
+  }
+  if (nearest == kNoTerminal) return false;
+  terminal_lower_bounds(from_target, stride, rows);
+  std::uint64_t budget = std::max(1000, nearest + 600);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    FieldWindow tiles{columns, rows, 0, 0};
+    for (int y = 1; y <= rows; ++y) {
+      for (int x = 1; x <= columns; ++x) {
+        const int i = y * stride + x;
+        if (static_cast<std::uint64_t>(from_source[i]) + from_target[i] > budget) continue;
+        tiles.x0 = std::min(tiles.x0, x);
+        tiles.y0 = std::min(tiles.y0, y);
+        tiles.x1 = std::max(tiles.x1, x);
+        tiles.y1 = std::max(tiles.y1, y);
+      }
+    }
+    // The tile containing the nearest target always meets this budget.
+    const FieldWindow crop{window.x0 + (tiles.x0 - 1) * kTraceTile,
+                           window.y0 + (tiles.y0 - 1) * kTraceTile,
+                           std::min(window.x1, window.x0 + tiles.x1 * kTraceTile - 1),
+                           std::min(window.y1, window.y0 + tiles.y1 * kTraceTile - 1)};
+    // A cheaper or tied route missing from the trial must either start at
+    // an omitted target or visit a tile immediately outside the rectangle.
+    std::uint64_t omitted = UINT64_MAX;
+    seeds.clear();
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+      const int tile = target_tiles[i];
+      if (tile < 0) continue;
+      const auto cost = static_cast<unsigned>(from_source[tile]);
+      if (cost <= budget) seeds.push_back(targets[i]);
+      else omitted = std::min<std::uint64_t>(omitted, cost);
+    }
+    const auto boundary = [&](int x, int y) {
+      const int i = y * stride + x;
+      const auto lower = static_cast<std::uint64_t>(from_source[i]) + from_target[i];
+      omitted = std::min(omitted, lower);
+    };
+    for (int y = std::max(1, tiles.y0 - 1); y <= std::min(rows, tiles.y1 + 1); ++y) {
+      if (tiles.x0 > 1) boundary(tiles.x0 - 1, y);
+      if (tiles.x1 < columns) boundary(tiles.x1 + 1, y);
+    }
+    for (int x = tiles.x0; x <= tiles.x1; ++x) {
+      if (tiles.y0 > 1) boundary(x, tiles.y0 - 1);
+      if (tiles.y1 < rows) boundary(x, tiles.y1 + 1);
+    }
+    if (omitted == UINT64_MAX) return false;  // The ordinary window already suffices.
+    auto local = spec;
+    local.window = Rect{crop.x0 * grid.cell, crop.y0 * grid.cell,
+                        crop.x1 * grid.cell, crop.y1 * grid.cell};
+    FieldStats trial;
+    compute_field_cpu(local, seeds, dist, &trial);
+    const auto work = stats.relaxations + trial.relaxations;
+    if (trial.early_stopped && trial.stop_distance < omitted) {
+      stats = trial;
+      stats.relaxations = work;
+      return true;
+    }
+    stats.relaxations = work;
+    budget = trial.early_stopped ? trial.stop_distance : budget * 3;
+  }
+  return false;
+}
+}  // namespace
+
 void compute_trace_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targets,
                              std::uint32_t* dist, FieldStats& stats) {
   const auto start = Clock::now();
-  if (!spec.grid || spec.grid->cell <= 0 || spec.grid->cells.empty()) {
-    compute_field(spec, targets, dist, false, &stats);
-    return;
-  }
-  const Grid& grid = *spec.grid;
-  // Bound speculative work. The cell limit also keeps grid-coordinate sums
-  // in int range when expanding a rectangle by a finite price divided by ten.
-  if (!spec.diagnostics && !spec.sources.empty() && targets.size() >= 16 &&
-      spec.layer_costs == kUnitLayerCosts && grid.cells.size() <= kMaxPreparedCells) {
-    const FieldWindow window = field_window(grid, spec);
-    FieldWindow source{window.x1, window.y1, window.x0, window.y0};
-    bool inside = true;
-    for (auto cell : spec.sources) {
-      if (cell < 0 || static_cast<std::size_t>(cell) >= grid.cells.size()) {
-        inside = false;
-        break;
+  if (spec.grid && spec.grid->cell > 0 && !spec.grid->cells.empty() && !spec.diagnostics &&
+      !spec.sources.empty() && !targets.empty() && spec.layer_costs == kUnitLayerCosts &&
+      spec.grid->cells.size() <= kMaxPreparedCells) {
+    try {
+      if (try_terminal_window(spec, targets, dist, stats)) {
+        stats.ms = ms_since(start);
+        return;
       }
-      const int xy = cell % grid.N, y = xy / grid.W, x = xy % grid.W;
-      if (x < window.x0 || x > window.x1 || y < window.y0 || y > window.y1) {
-        inside = false;
-        break;
-      }
-      source.x0 = std::min(source.x0, x);
-      source.y0 = std::min(source.y0, y);
-      source.x1 = std::max(source.x1, x);
-      source.y1 = std::max(source.y1, y);
-    }
-    const auto area = [](FieldWindow w) { return std::int64_t{w.x1 - w.x0 + 1} * (w.y1 - w.y0 + 1); };
-    std::vector<std::int32_t> seeds;
-    int radius = 40;
-    for (int attempt = 0; inside && attempt < 3; ++attempt) {
-      const FieldWindow crop{std::max(window.x0, source.x0 - radius),
-                             std::max(window.y0, source.y0 - radius),
-                             std::min(window.x1, source.x1 + radius),
-                             std::min(window.y1, source.y1 + radius)};
-      if (area(crop) * 2 >= area(window)) break;
-      seeds.clear();
-      const int first = crop.y0 * grid.W + crop.x0, last = crop.y1 * grid.W + crop.x1;
-      try {
-        for (const int target : targets) {
-          if (target < 0 || static_cast<std::size_t>(target) >= grid.cells.size()) continue;
-          const int xy = target % grid.N;
-          if (xy < first || xy > last) continue;
-          const int x = xy % grid.W;
-          if (x >= crop.x0 && x <= crop.x1) seeds.push_back(target);
-        }
-      } catch (const std::bad_alloc&) {
-        break;
-      }
-      if (!seeds.empty()) {
-        auto local = spec;
-        local.window = Rect{crop.x0 * grid.cell, crop.y0 * grid.cell,
-                            crop.x1 * grid.cell, crop.y1 * grid.cell};
-        FieldStats trial;
-        compute_field_cpu(local, seeds, dist, &trial);
-        const auto work = stats.relaxations + trial.relaxations;
-        // Every path touching an omitted cell must make at least radius+1
-        // planar moves from any source. A strict inequality preserves all
-        // equally cheap sources and every equal-cost predecessor for traceback.
-        if (trial.early_stopped) {
-          const auto price_radius = static_cast<int>(trial.stop_distance / kCostStraight);
-          if (price_radius <= radius) {
-            stats = trial;
-            stats.relaxations = work;
-            stats.ms = ms_since(start);
-            return;
-          }
-          stats.relaxations = work;
-          radius = price_radius;
-          continue;
-        }
-        stats.relaxations = work;
-      }
-      // Saturate at the board extent before multiplying a price-derived radius.
-      radius = std::min(radius, std::max(grid.W, grid.H)) * 3;
+    } catch (const std::bad_alloc&) {
+      // The ordinary field can reuse the caller's distance plane.
     }
   }
   compute_field(spec, targets, dist, false, &stats);

@@ -46,9 +46,10 @@ general field on four layers with foreign history fees and equal-price
 seeds. The cell-cache self-check also changes layer masks, pad geometry
 and grid pitch while comparing every emitted cell with the direct scan.
 
-The focused-field tests put a target one step beyond the first speculative
-window. They check a cheaper inside via, a tie with the outside target, a
-cheaper outside path, and the exhaustion verdict in a clipped window.
+The focused-field tests check competing via and planar routes, displaced
+tile corners, and ties across widely separated sources. They also cover
+a clipped search, a full-board source exclusion and an invalid source
+that prevents sealing.
 
 ## Suites
 

@@ -1911,3 +1911,127 @@ python bench/compare_phases.py --baseline build/openpda-route.exe `
   --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
   --rounds 6 --out-dir build/round5-replay
 ```
+
+## Tenfold exploration, sixth round (2026-11-28)
+
+The incremental control is `3d508ed` with `--focused-field` and mixed PGO.
+In its Hades GND trace, 49 queries fell back to the caller's window and
+accounted for 27.19 million field-work units, including their local probes.
+Several source sets had over 120,000 cells. A single rectangle around a
+widely distributed source could already cover most of the board.
+
+The new focused search groups terminals into 16×16 tiles. Two sweeps
+compute the unobstructed octile distance to source and target tile origins.
+Each distance is scaled to fine cells and reduced by up to 210 price units
+to cover the relative offsets of the endpoints within their tiles.
+Ignoring obstacles, entry fees and layer changes gives lower bounds on the
+actual path price. The sum of the two bounds at a tile is a lower bound
+on every source-to-target path through it.
+
+The trial window encloses all tiles that meet a price budget. It drops
+targets whose source-side lower bound exceeds that budget. An omitted
+path must end at a dropped target or cross the first tile beyond the
+window, including a diagonal corner. The solver compares the local result
+with the least bound for either event. Strict inequality certifies the
+winner and all its tied alternatives; otherwise the solver widens the
+trial or runs the ordinary field. The public numeric-field API and
+precomputed successful routes still use their full distance planes.
+
+For full-board requests with at most 1,024 source cells, a bounded walk
+can prove that the complete source component contains no target. The full
+board has no artificial boundary, so this establishes failure and the
+seal verdict directly. Focused mode records zero weighted cells for this
+proof. A diagnostic replay checked all 11 such verdicts against independent
+weighted fields. Those reference fields settled 26,646,624 cells in Hades
+signals and 1,111,902 in STM32 GND.
+
+### Prototype comparisons
+
+All screens used the frozen fifth-round profile and both pinned boards,
+with two or three interleaved rounds per candidate. Every screened variant
+matched the four reference hashes and all non-timing report fields except
+the focused field-work count. The separate panels used their own round-5
+controls.
+
+| Candidate | Paired speedup vs round 5 | Decision |
+|---|---:|---|
+| Two-sided tile bounds / apply only after the old source window | 1.154× / 1.096× | Apply the two-sided bounds directly. |
+| Reject individual prepared-queue pops by price plus source bound | 0.994–1.064× | Fewer cells did not compensate for the checks in the expansion loop. |
+| 8-cell / 32-cell tiles / layer-dependent via bounds | 1.120× / 1.097× / 1.110× | Retain 16-cell tiles with a shared layer-independent bound. |
+| Check the first excluded tile and target / also reuse search buffers | 1.214× / 1.232× | Retain both. |
+| Certify all possible descending stale-field continuations during precomputation | 1.168× | Its extra complexity offered little over the 1.152× tile control in that panel. |
+| One-dimensional projections / full-board failure proofs / proofs with a wider initial budget | 1.159× / 1.272× / 1.314× | Retain the two-dimensional transform, failure proofs and a starting budget of at least 1,000. |
+
+### Correctness and resource measurements
+
+| Fixed phase | Round 5 focused work | Round 6 focused work | Reduction | KiCad unconnected items |
+|---|---:|---:|---:|---:|
+| STM32 signals | 5,602,051 | 4,350,500 | 22.3% | 21 |
+| STM32 GND | 9,299,851 | 8,039,312 | 13.6% | 4 |
+| Hades signals | 94,664,821 | 70,754,241 | 25.3% | 49 |
+| Hades GND | 36,189,130 | 16,488,902 | 54.4% | 11 |
+
+Both native Clang test profiles passed. A 550-case weighted-field
+differential included dispersed source clusters, clipped windows,
+direction and layer restrictions, zero-price vias and overflow. All 500
+successful and 50 exhausted cases matched. The checker followed 68,647
+optimal cells with 46,499 branching ties. On the two actual boards the
+diagnostic repeated the ordinary solver at all 295 successful certificates.
+It matched every winning source and all 373,045 visited optimal cells,
+including 307,243 branching ties.
+
+In focused mode the four fixed outputs reproduced the pinned SHA-256
+values and all non-timing fields apart from `field_relaxations`. The
+default mode also preserved that counter. The four phase peaks with the
+option were 139.12 / 36.83 / 223.10 / 130.88 MiB. Fixed-input KiCad DRC
+matched the unconnected counts and the class sets. Independently refilled
+Hades pipelines ended at seven unconnected items in both rounds. Total
+findings were 255 and 267, including 52 and 64 inherited PTH-pad shorts.
+All other class counts matched. Both focused binaries produced identical
+signals and GND outputs from the common refilled input `4CCDC528…`.
+The new full pipeline took 15.10 s including KiCad, with router signals
+and GND times of 1.47 and 1.10 s. The previous round's separate pipeline
+took 26.80 s. Paired fixed-input runs provide the timing comparison.
+Local prototype sources, traces and gate outputs are in `build/tenfold-r6`.
+
+All four N32 functional replays passed with the option enabled for 194
+router invocations. Their 48 / 32 / 26 / 13 boards matched round 5 byte
+for byte. The retained source was trained with Clang 23.1.5,
+`-TrainMixed -TrainFocused`, using N32 and the ordinary and focused STM32
+and Hades phases. Both the training build and a second build from frozen
+profile `10D6262D…` produced executable `CB0BFD3B…`.
+
+### Sixth-round interleaved timing
+
+| Fixed phase | Release median s | Round 5 focused median s | Round 6 focused median s | Paired speedup vs release | Paired speedup vs round 5 |
+|---|---:|---:|---:|---:|---:|
+| STM32 signals | 0.414 | 0.097 | 0.080 | 5.220× | 1.234× |
+| STM32 GND | 0.600 | 0.173 | 0.164 | 3.657× | 1.049× |
+| Hades signals | 4.915 | 1.376 | 1.081 | 4.550× | 1.269× |
+| Hades GND | 4.343 | 1.434 | 1.085 | 4.007× | 1.329× |
+
+In six rounds the four-phase sums had medians of 10.284, 3.083 and
+2.410 s respectively. The paired median was **1.283× over round 5**
+(range 1.262–1.287×) and **4.268× over the release** (range 4.193–4.313×).
+Including process startup and I/O gave 1.269× and 4.104×. The release
+itself ran faster than in the prior day's comparison. In this panel the
+round-5 control measured 3.339× over release and the tenfold budget was
+1.028 s.
+
+An independent four-round panel compared just the release and round 6.
+The median totals were 12.107 and 2.510 s. Paired speedups were 4.102 /
+5.041 / 4.605 / 6.317×, median **4.823×**, or 4.641× including process
+startup and I/O. Switching the option on and off in the same round-6
+executable gave 6.040 s off and 2.876 s on, a paired **2.129×** in four
+rounds. All 136 timed outputs passed their hash and report gates. The
+published binary also reproduced the STM32 signals output and its
+4,350,500 focused field-work count in a post-copy smoke run.
+
+To reproduce the time and board comparisons in a fresh directory, run
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate r5 build/openpda-route-tenfold-r5.exe --focused-candidate r5 `
+  --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
+  --rounds 6 --out-dir build/round6-replay
+```

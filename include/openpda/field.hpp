@@ -123,9 +123,10 @@ struct UnreachableWindow {
 };
 
 /// Certify a failed CPU source pick without producing a numeric distance
-/// plane. A missing certificate requires the ordinary weighted search.
+/// plane. Focused mode may certify a full-board failure with zero weighted
+/// cells settled. A missing certificate requires the ordinary weighted search.
 [[nodiscard]] std::optional<UnreachableWindow> count_unreachable_window(
-    const FieldSpec& spec, std::span<const std::int32_t> targets);
+    const FieldSpec& spec, std::span<const std::int32_t> targets, bool focused = false);
 
 /// For a final repair that consumes only the failure verdict and field-work
 /// count. Returns the exact number of finite target-reachable cells when
