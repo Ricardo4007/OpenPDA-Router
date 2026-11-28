@@ -66,6 +66,14 @@ work as round six. Prune revisits nets with accepted edits and uses the
 spatial index on large nets. The per-net connectivity and island checks
 still decide each change. [Seventh-round data](PERF_TUNING_LOG.md#tenfold-exploration-seventh-round-2026-11-28)
 
+Round eight tests portability across board identities, grid pitches, layer
+counts and unequal planar prices. A weighted window uses the minimum
+physical-layer multiplier to bound every candidate path. The disconnected
+component proof uses the maximum multiplier when bounding a finite
+witness. These conditions depend on the routing request. The four-phase
+speed claims cover the two pinned inputs and the stated flags.
+[Applicability and measurements](PERF_TUNING_LOG.md#eighth-round-applicability-and-weighted-layer-costs-2026-11-28)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

@@ -5,20 +5,21 @@ local files. The manifest records the hashes used for this delivery.
 
 ## Tenfold research build
 
-The working sources on `codex/tenfold-routing-exploration` build a separate
-experimental executable. The release installed for the OpenPDA pipeline
-still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
+The standard research executable is the round-7 build from `ee7045c`.
+The working sources on `codex/tenfold-routing-exploration` also support
+the weighted CPU build described below. The OpenPDA pipeline uses the
+release from `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
 
 | Research artifact | SHA-256 |
 |---|---|
 | `build/openpda-route-tenfold.exe` | `1454BC637A7055A2DFDA4CBCC2FF19F73FEC7766AE9F00C14B96F56D198349CC` |
 | `profiles/openpda-tenfold-r7-9766ce12055d.profdata` | `9766CE12055DF82E2FCADC56FD693C95DCAD49214AF4380A313094B55F7F6DB6` |
-| Working-tree native sources and headers | `E7870979FBDFB45A1E23E8E2A7FBD012620D4D15DFB43B9116D7B8DDB2F41195` |
+| Round-7 native sources and headers | `E7870979FBDFB45A1E23E8E2A7FBD012620D4D15DFB43B9116D7B8DDB2F41195` |
 
 Use `--focused-field` on the research binary to enable the certified terminal
 windows. The experimental profile was trained on N32, STM32 and Hades with
 `-TrainMixed -TrainFocused`. The training build and a second build from the
-frozen profile produced the same binary. This command reproduces it.
+frozen profile produced the same binary. Run this command from `ee7045c`.
 
 ```powershell
 pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r7-9766ce12055d.profdata `
@@ -51,6 +52,29 @@ Its frozen profile is `profiles/openpda-tenfold-r6-10d6262d8b04.profdata`
 (`10D6262D8B0406CC1D4FC824F342F82912BD34682833D917B4B422EA851594D4`).
 The [seventh-round log](PERF_TUNING_LOG.md#tenfold-exploration-seventh-round-2026-11-28)
 records the current comparisons, correctness checks and alternative prototypes.
+
+### Weighted CPU research build
+
+Use `build/openpda-route-weighted.exe` with `--focused-field` and, for
+example, `--layer-cost F.Cu=2`. The executable also accepts unit prices.
+Round 7 retains the standard research entry point after the unit-price
+comparisons. Both builds route the benchmark boards with identical geometry
+when given the same prices. [Scope and timings](PERF_TUNING_LOG.md#eighth-round-applicability-and-weighted-layer-costs-2026-11-28)
+
+| Weighted research artifact | SHA-256 |
+|---|---|
+| `build/openpda-route-weighted.exe` | `8BB2CB1C98E3BE8476839153DB61F4136A492F5C7E3BB24C59AFC10F33E1AF39` |
+| `profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata` | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
+| Working-tree native sources and headers | `76F033EFDD9FB109BF404E9F5E2CAB432C4DF729B86E26FC9B28E58DF4514E73` |
+
+Training used `-TrainMixed -TrainFocused`, including an additional
+`B.Cu=3` workload. The trained executable and the frozen-profile
+rebuild were byte-identical. Rebuild with
+
+```powershell
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata `
+    -Out build/openpda-route-weighted.exe -ObjDir build/weighted-rebuild-obj
+```
 
 ## Current delivery
 

@@ -2139,3 +2139,127 @@ rounds gave 5.110× over release. A direct four-round focused comparison
 gave 1.087× over round 6. In three default-mode rounds the incremental
 gain was 1.020×. The published binary reproduced the pinned STM32 signals
 board in a post-copy smoke test.
+
+## Eighth-round applicability and weighted layer costs (2026-11-28)
+
+The incremental control is round 7, commit `ee7045c`, mixed-PGO binary
+`1454BC63…`. A source audit found the benchmark board names in runtime
+comments. The performance paths dispatch on geometry, grid size, layer
+count, masks, prices and the requested backend. Ground-phase selection
+still uses the net named `GND`, and the Hades benchmark supplies an explicit
+signal-net order on the CLI. The training profile and measured speedups
+are specific to the sampled workloads and the reference machine.
+
+As a correctness check, we changed the STM32 filename, board title and
+all 51 non-ground net names. After reversing those substitutions, the
+signals and chained GND outputs were byte-identical to the originals.
+All non-timing report fields also matched, including the focused work
+counts, on both round 7 and round 8.
+
+### Weighted CPU search
+
+Round 7's terminal window required unit planar multipliers. Round 8 uses
+the least multiplier across physical layers to convert a candidate price
+to unit planar distance. For integer prices, dividing by this positive
+multiplier and comparing strictly against the omitted-path bound keeps
+every equal-price alternative. Vias keep their configured price. The
+two- and four-layer prepared-row loop charges each planar edge at the
+current layer's rate. Its dominance check compares two paths on that
+same layer. The reach-count shortcut bounds a witness using the largest
+physical-layer multiplier; excessive prices fall back to numeric search.
+
+The numeric kernel retains its two- or four-layer and unrestricted-mask
+conditions. The terminal-window proof can also operate on other supported
+layer counts through the general CPU kernel. A zero physical multiplier
+supplied through the C++ API disables the positive-price shortcuts. The
+CLI accepts multipliers from 1 through 1,000. Diagnostics, GPU capability
+checks and the existing scratch-space limits still govern dispatch.
+
+### Validation beyond the timing workloads
+
+* A 420-case differential exercised 60 grids per layer count from two
+  through eight. Four grid pitches (40, 75, 127 and 250 μm), varying
+  aspect ratios, clipped windows offset from the grid origin, direction and
+  layer masks, zero-price vias and overflow were included. There were
+  318 positive-weight cases with generated multipliers, 18 with a zero
+  multiplier and 84 unit-price cases. Against the general scalar
+  solver, every ordinary distance label and work count matched. The two
+  binaries' ordinary output streams agreed across 354,640,440 bytes
+  (SHA-256 `C116DC90…`). Focused search matched all 379 successful and
+  41 exhausted outcomes, including 22,949 optimal cells and 14,330
+  branching ties.
+* The local `first_mcu_controller.kicad_pcb` fixture was stripped into
+  scratch storage for a correctness replay. Its file hash was preserved.
+  With two passes and front/back multipliers of 3/2, both builds produced
+  the same signals board (`B5D289E2…`) and chained ground board
+  (`2EBEF8A3…`). All routing outcomes matched, with 124 and 161 routes
+  and zero router-created geometry violations. Focused signals work
+  increased from 171.29 to 182.44 million cells; GND work decreased from
+  73.48 to 27.26 million. This fixture was used solely for correctness.
+* With the usual unit prices, all four pinned boards and every non-timing
+  report field matched round 7 in the corresponding mode. With
+  `F.Cu=2`, default mode again matched the control's boards and counters.
+  Focused mode reproduced the boards and all outcomes, with KiCad
+  unconnected counts of 21 / 1 / 34 / 7. DRC class sets and all counts
+  outside inherited Hades PTH-pad shorts matched. The four N32 replays
+  reproduced all 48 / 32 / 26 / 13 boards from round 7. Both native
+  Clang test profiles passed, including GPU parity.
+* Independent Hades pipelines at ordinary layer prices both ended at
+  seven unconnected items. Total findings were 239 and 267, including
+  36 and 64 inherited PTH-pad shorts. Every other class count matched.
+  Both binaries routed the same refilled input `972D16A0…` to identical
+  phase boards and non-timing reports. The new pipeline took 16.31 s
+  including KiCad (router signals/GND 1.62/0.81 s), against 15.78 s in
+  round 7's separate pipeline run.
+
+### Matched four-phase timings
+
+Both executables used `--focused-field` and identical prices within each
+comparison. Each ground phase started from the control's signals output
+for that price policy. The PGO training set included `B.Cu=3`; the two
+non-unit price policies in the table were held out from training.
+
+| Price policy | Rounds | Round 7 median total s | Round 8 median total s | Paired speedup |
+|---|---:|---:|---:|---:|
+| All layers 1 | 5 | 2.235 | 2.282 | 0.988× |
+| F.Cu 2, all others 1 | 4 | 9.433 | 3.385 | 2.771× |
+| F.Cu 4, B.Cu 2, Hades In1.Cu 5 and In2.Cu 3 | 3 | 7.958 | 3.110 | 2.559× |
+
+With `F.Cu=2`, the four phase speedups in STM32 signals/GND and Hades
+signals/GND order were 3.053 / 3.065 / 2.261 / 3.826×. The four paired
+total ratios ranged from 2.763 to 2.810×. With ordinary unit prices the
+new executable was slower in all five pairs. A separate four-round panel
+against the original release measured 4.921× for round 7 and 4.888× for
+round 8 at unit prices. Keep the round-7 executable as the standard
+research entry point and publish round 8 separately for weighted work.
+
+The frozen-profile screening panel isolated each change with `F.Cu=2`.
+The positive-price terminal window alone gave 1.609×, the weighted
+prepared-row loop alone 1.337× and both together 2.140×. Adding the
+weighted finite-witness proof gave 2.441× in a second screening panel.
+The retained executable was then retrained with `-TrainMixed -TrainFocused`
+and reproduced from its frozen profile.
+
+With PGO disabled on **both** source revisions, the same Clang AVX2/LTO
+build and `F.Cu=2` comparison took 13.480 s on round 7 and 4.051 s on
+round 8. Three paired rounds gave **3.331×** (range 3.328–3.368×).
+The weighted algorithmic gain thus also appeared without any training
+profile. PGO reduced absolute time on both revisions.
+
+Two additional weighted rounds using the repository benchmark command
+gave 3.745× over the original release with `F.Cu=2` on both binaries.
+Across the final nominal, weighted, mixed, non-PGO and release panels,
+184 timed phase outputs matched their policy's control hashes. A
+post-copy smoke run of `build/openpda-route-weighted.exe` reproduced
+the weighted STM32 signals board and its 7,092,672 field-work count.
+
+The following gate applies the specified layer cost to the baseline
+and both candidates and records it in `inputs.json`. Use a fresh output
+directory. Local audit data are under `build/tenfold-r8-weighted`.
+
+```powershell
+python bench/compare_phases.py --baseline build/openpda-route.exe `
+  --candidate r7 build/openpda-route-tenfold.exe --focused-candidate r7 `
+  --candidate weighted build/openpda-route-weighted.exe --focused-candidate weighted `
+  --layer-cost F.Cu=2 --rounds 4 --out-dir build/weighted-price-replay
+```

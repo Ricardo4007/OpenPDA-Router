@@ -437,13 +437,19 @@ bool source_component_excludes_targets(const FieldSpec& spec,
   return source_component_excludes_targets(spec, targets, 4096);
 }
 
+// Only physical layers contribute to the price bounds. A zero multiplier
+// supplied through the C++ API needs the ordinary zero-cost expansion.
+static auto physical_layer_costs(const FieldSpec& spec) {
+  return std::span(spec.layer_costs).first(static_cast<std::size_t>(spec.grid->L));
+}
+
 // Count the actual target-reachable cells in the selected window. Every
 // cell in shell h has a path of at most 15 + 16*h original edges.
 static std::optional<UnreachableWindow> prove_unreachable_window(
     const FieldSpec& spec, std::span<const std::int32_t> targets, std::size_t source_limit) {
   const Grid& grid = *spec.grid;
   if (spec.sources.empty() || spec.diagnostics || spec.allow || spec.via_allow ||
-      spec.layer_costs != kUnitLayerCosts || grid.L < 2 || grid.L > 4 ||
+      grid.L < 2 || grid.L > 4 || std::ranges::min(physical_layer_costs(spec)) == 0 ||
       !std::ranges::all_of(spec.layer_dirs, [](auto m) { return m == kAllDirections; }))
     return std::nullopt;
   constexpr int width_bits = 16;
@@ -556,7 +562,8 @@ static std::optional<UnreachableWindow> prove_unreachable_window(
     if (word >= 0) offer(word, bit);
     else if (passable(grid, spec, t, t / grid.N)) terminals_inside = false;
   }
-  const auto max_cost = max_entry + std::max(kCostDiagonal, spec.allow_via ? spec.via_cost : 0u);
+  const auto max_planar = kCostDiagonal * std::ranges::max(physical_layer_costs(spec));
+  const auto max_cost = max_entry + std::max(max_planar, spec.allow_via ? spec.via_cost : 0u);
   // A witness below the sentinel for every visited cell proves the exact
   // number of finite distances, even though their individual prices are unused.
   const auto max_edges = (static_cast<std::uint64_t>(kDistInf) - 1) / max_cost;
@@ -794,10 +801,12 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
     };
 
     // For p -> cell -> next, p can reach a shared neighbour directly for
-    // at most 14 plus its entry cost. Going through cell costs at least 20
-    // plus the same entry cost. The direct relaxation (or an earlier one
-    // dominating it) already set an equal or better bound.
+    // at most 14 planar units plus its entry fee. Going through cell costs
+    // at least 20 units on the same layer, with the same final entry fee.
+    // The direct relaxation already set an equal or better bound.
     const auto flags = entries[cell];
+    const auto straight = kCostStraight * spec.layer_costs[layer];
+    const auto diagonal = kCostDiagonal * spec.layer_costs[layer];
     const auto planar = [&]<int from_dx, int from_dy>() {
       const auto move = [&]<int dx, int dy, Arrival tag>() {
         constexpr int x_from_parent = from_dx + dx;
@@ -807,7 +816,7 @@ void continue_with_prepared_rows(const FieldSpec& spec, FieldWindow window,
           constexpr auto boundary = (dx < 0 ? kLeftEdge : dx > 0 ? kRightEdge : 0u) |
                                     (dy < 0 ? kTopEdge : dy > 0 ? kBottomEdge : 0u);
           if (!(flags & boundary))
-            relax(cell + dy * width + dx, dx && dy ? kCostDiagonal : kCostStraight, tag);
+            relax(cell + dy * width + dx, dx && dy ? diagonal : straight, tag);
         }
       };
       // Keep the order of all successful queue insertions, including ties.
@@ -1001,10 +1010,10 @@ bool compute_field_cpu(const FieldSpec& spec, std::span<const std::int32_t> targ
   const std::uint64_t* const src_bits_ptr = src_bits.data();
 
   // The compact entry word must represent every finite soft-copper fee.
-  // Diagnostics, non-unit costs and restricted masks use the ordinary loop.
+  // Diagnostics, zero-price layers and restricted masks use the ordinary loop.
   const bool prepare_rows = !diagnostics && (L == 2 || L == 4) &&
       spec.allowed_layers == 0xFF && !spec.allow && !spec.via_allow &&
-      spec.layer_costs == kUnitLayerCosts &&
+      std::ranges::min(physical_layer_costs(spec)) > 0 &&
       std::ranges::all_of(spec.layer_dirs, [](auto mask) { return mask == kAllDirections; }) &&
       (!spec.allow_rip || spec.rip_pen < kEntryMask - UINT16_MAX) &&
       static_cast<std::size_t>(plane) <= kMaxPreparedCells;
@@ -1328,6 +1337,10 @@ bool try_terminal_window(const FieldSpec& spec, std::span<const std::int32_t> ta
                          std::uint32_t* dist, FieldStats& stats) {
   const Grid& grid = *spec.grid;
   const FieldWindow window = field_window(grid, spec);
+  // Tile bounds are expressed in unit planar prices. Even a path that
+  // changes layers must pay the smallest physical multiplier for each move.
+  const auto min_price = std::ranges::min(physical_layer_costs(spec));
+  if (min_price == 0) return false;
   const int columns = (window.x1 - window.x0) / kTraceTile + 1;
   const int rows = (window.y1 - window.y0) / kTraceTile + 1;
   const int stride = columns + 2;
@@ -1436,13 +1449,14 @@ bool try_terminal_window(const FieldSpec& spec, std::span<const std::int32_t> ta
     FieldStats trial;
     compute_field_cpu(local, seeds, dist, &trial);
     const auto work = stats.relaxations + trial.relaxations;
-    if (trial.early_stopped && trial.stop_distance < omitted) {
+    const auto unit_price = trial.stop_distance / min_price;
+    if (trial.early_stopped && unit_price < omitted) {
       stats = trial;
       stats.relaxations = work;
       return true;
     }
     stats.relaxations = work;
-    budget = trial.early_stopped ? trial.stop_distance : budget * 3;
+    budget = trial.early_stopped ? unit_price : budget * 3;
   }
   return false;
 }
@@ -1452,7 +1466,7 @@ void compute_trace_field_cpu(const FieldSpec& spec, std::span<const std::int32_t
                              std::uint32_t* dist, FieldStats& stats) {
   const auto start = Clock::now();
   if (spec.grid && spec.grid->cell > 0 && !spec.grid->cells.empty() && !spec.diagnostics &&
-      !spec.sources.empty() && !targets.empty() && spec.layer_costs == kUnitLayerCosts &&
+      !spec.sources.empty() && !targets.empty() &&
       spec.grid->cells.size() <= kMaxPreparedCells) {
     try {
       if (try_terminal_window(spec, targets, dist, stats)) {

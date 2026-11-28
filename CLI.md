@@ -77,7 +77,7 @@ use.
 | `--no-prune` | off | keep dangling stubs and idle vias (diagnostic; a historical 4-layer measurement put prune at ~18 s, but it has not been re-measured on the two benchmark boards, so do not quote it as a current cost) |
 | `--rip-pen N` | 600 | price for entering another net's copper, in cost units |
 | `--via-cost N` | 150 | price of a layer change, in cost units |
-| `--layer-cost LAYER=N` | 1 | multiplier for straight and diagonal steps on a named copper layer, integer 1–1000. Repeat for additional layers. Uses the CPU field. |
+| `--layer-cost LAYER=N` | 1 | multiplier for straight and diagonal steps on a named copper layer, integer 1–1000. Repeat for additional layers. The CPU field supports unequal prices with `--focused-field`; a via keeps the configured via cost. |
 | `--no-via` | off | prohibit new layer changes |
 | `--repair-depth N` | 1 | recursion depth when a ripped net is revived |
 | `--repair-budget N` | 24 | number of repairs one commit may perform |

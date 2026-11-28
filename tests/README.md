@@ -55,6 +55,10 @@ The independent-net prune fixture peels a three-link dead end over
 successive rounds. It also removes a 15 μm redundant piece whose two
 ends lie inside a pad on another net and checks the surviving board order.
 
+The positive-layer-price fixture compares the entire numeric plane to the
+general solver, checks a via against a cheaper and a tied planar path, and
+exercises the overflow limit in the disconnected-component proof.
+
 ## Suites
 
 | file | covers |

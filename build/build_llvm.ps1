@@ -153,6 +153,8 @@ $train += ,(@("--board", $stm_board, "--output", "$tmp/r.kicad_pcb", "--phase", 
 if ($TrainFocused) {
   $focused = foreach ($run in $train[0..3]) { ,($run + @("--focused-field")) }
   $train += $focused
+  # Include unequal planar prices in the profile for the weighted CPU paths.
+  foreach ($run in $focused) { $train += ,($run + @("--layer-cost", "B.Cu=3")) }
 }
 foreach ($run in $train) {
   & $gen @run | Out-Null

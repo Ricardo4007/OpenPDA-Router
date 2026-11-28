@@ -1245,6 +1245,57 @@ void test_first_via_offer() {
   }
 }
 
+void test_positive_layer_prices() {
+  constexpr nm pitch = 100'000;
+  Grid g = make_grid(32 * NM_PER_MM, 22 * NM_PER_MM, pitch, Rules{}, 4);
+  std::ranges::fill(g.cells, 0u);
+  std::ranges::fill(g.via_ok, 1);
+  std::ranges::fill(g.via_ok_fixed, 1);
+  const int start = g.idx(0, 80, 80);
+  const std::array<int, 1> sources{start};
+  std::vector<int> targets{g.idx(1, 80, 80), start + 41};
+  for (int x = 0; x < 300; x += 10) targets.push_back(g.idx(3, x, 212));
+  FieldSpec spec;
+  spec.grid = &g;
+  spec.net = 1;
+  spec.sources = sources;
+  spec.layer_costs = {3, 4, 7, 1000, 1, 1, 1, 1};
+  std::vector<std::uint8_t> permit(g.cells.size(), 1);
+  std::vector<unsigned> ref(g.cells.size()), actual(ref.size());
+  for (const unsigned via : {1229u, 1230u, 1231u}) {
+    spec.via_cost = via;
+    spec.allow = permit.data();  // Same graph through the general scalar loop.
+    FieldStats general, prepared, focused;
+    compute_field(spec, targets, ref.data(), false, &general);
+    spec.allow = nullptr;
+    compute_field(spec, targets, actual.data(), false, &prepared);
+    check(general.relaxations > 2048 && actual == ref && prepared.relaxations == general.relaxations,
+          "positive per-layer prices preserve every tentative label after the row handoff");
+    compute_trace_field_cpu(spec, targets, actual.data(), focused);
+    bool equal = focused.early_stopped && focused.stop_distance == std::min(1230u, via) &&
+                 actual[start] == ref[start];
+    if (via >= 1230) {
+      for (int k = 0; k <= 41; ++k) equal &= actual[start + k] == ref[start + k];
+    }
+    check(equal, "weighted window retains the winning via or every tied planar step");
+  }
+
+  Grid strip = make_grid(3 * pitch, 360 * pitch, pitch, Rules{}, 2);
+  std::ranges::fill(strip.cells, 0u);
+  for (int l = 0; l < strip.L; ++l)
+    for (int x = 0; x < strip.W; ++x) strip.set_cell_occ(strip.idx(l, x, 1), kOccConflict);
+  const std::array<int, 1> isolated{strip.idx(0, 0, 0)}, goal{strip.idx(0, 0, 3)};
+  spec.grid = &strip;
+  spec.sources = isolated;
+  spec.allow_via = false;
+  spec.layer_costs[0] = 2;
+  auto count = count_unreachable_repair_field(spec, goal);
+  check(count && *count == static_cast<unsigned>(strip.W * (strip.H - 2)),
+        "weighted failure proof counts the reachable component");
+  spec.layer_costs[0] = UINT16_MAX;
+  check(!count_unreachable_repair_field(spec, goal), "weighted witness uses the most expensive planar step");
+}
+
 void test_field_heap_reuse_is_transparent() {
   // A6: `compute_field_cpu` reuses one `thread_local` radix heap per worker
   // (`clear()` resets the near and far buckets and the last-extracted key).
@@ -1650,6 +1701,7 @@ int main() {
   test_focused_field_certificate();
   test_terminal_tile_field();
   test_first_via_offer();
+  test_positive_layer_prices();
   test_packed_field_matches_three_plane();
   test_incumbent_score_order();
   test_field_sealed_window();

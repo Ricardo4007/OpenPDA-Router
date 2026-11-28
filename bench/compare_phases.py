@@ -29,13 +29,15 @@ def comparable(report):
     return result
 
 
-def route(exe, phase, source, directory, focused=False):
+def route(exe, phase, source, directory, focused=False, layer_costs=()):
     board, scope = phase.split("_")
     target = directory / f"{phase}.kicad_pcb"
     report = directory / f"{phase}.json"
     flags = []
     if focused:
         flags.append("--focused-field")
+    for cost in layer_costs:
+        flags.extend(["--layer-cost", cost])
     if board == "hades":
         if scope == "signals":
             flags += ["--net-order", ",".join(hades.ORDER), "--no-rip"]
@@ -50,7 +52,7 @@ def route(exe, phase, source, directory, focused=False):
     return target, info, elapsed
 
 
-def benchmark(binaries, out, rounds, focused_candidates=()):
+def benchmark(binaries, out, rounds, focused_candidates=(), layer_costs=()):
     for path, expected in INPUTS.items():
         if sha256(path) != expected:
             raise ValueError(f"Unexpected fixture SHA-256 for {path}")
@@ -63,7 +65,8 @@ def benchmark(binaries, out, rounds, focused_candidates=()):
     seeds = {"stm32_signals": STM32, "hades_signals": stripped}
     expected = {}
     for phase in PHASES:
-        board, info, _ = route(binaries["baseline"], phase, seeds[phase], reference)
+        board, info, _ = route(binaries["baseline"], phase, seeds[phase], reference,
+                               layer_costs=layer_costs)
         expected[phase] = sha256(board), comparable(info)
         if phase.endswith("_signals"):
             seeds[phase.replace("_signals", "_gnd")] = board
@@ -74,6 +77,7 @@ def benchmark(binaries, out, rounds, focused_candidates=()):
         "input_sha256": {k: sha256(p) for k, p in seeds.items()},
         "reference_sha256": {p: pair[0] for p, pair in expected.items()},
         "focused_candidates": sorted(focused_candidates),
+        "layer_costs": list(layer_costs),
     }
     (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     samples = []
@@ -89,7 +93,8 @@ def benchmark(binaries, out, rounds, focused_candidates=()):
                     directory = out / f"round-{index + 1}" / name
                     directory.mkdir(parents=True, exist_ok=True)
                     focused = name in focused_candidates
-                    target, report, process_s = route(binaries[name], phase, seeds[phase], directory, focused)
+                    target, report, process_s = route(binaries[name], phase, seeds[phase], directory,
+                                                      focused, layer_costs)
                     wanted_hash, wanted = expected[phase]
                     actual = comparable(report)
                     differences = sorted(k for k in wanted.keys() | actual.keys()
@@ -144,6 +149,8 @@ def main():
                     help="enable --focused-field for this candidate and compare all outcome counters")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--rounds", default=3, type=int)
+    ap.add_argument("--layer-cost", action="append", default=[], metavar="LAYER=N",
+                    help="apply the same planar cost to every binary, including the reference")
     args = ap.parse_args()
     if args.rounds < 1:
         ap.error("--rounds must be positive")
@@ -157,7 +164,8 @@ def main():
             ap.error(f"missing executable {path}")
     if set(args.focused_candidate) - (binaries.keys() - {"baseline"}):
         ap.error("--focused-candidate must name an existing --candidate")
-    results = benchmark(binaries, args.out_dir.resolve(), args.rounds, args.focused_candidate)
+    results = benchmark(binaries, args.out_dir.resolve(), args.rounds, args.focused_candidate,
+                        args.layer_cost)
     for name, data in results.items():
         print(f"{name}: {data['median_total_speedup']:.3f}x four-phase median paired speedup")
 
