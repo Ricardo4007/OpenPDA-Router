@@ -2279,3 +2279,62 @@ router-created violations. OpenPDA's own Python native phase runner also
 produced the same STM32 signals and chained GND boards and non-timing
 reports as the previous delivery. Adoption logs are local under
 `build/adopt-weighted-delivery`.
+
+## Focused CPU default and remaining headroom
+
+Source commit `bc39ae4` makes focused CPU fields the default in the CLI
+and `RouteOptions`. The last of `--focused-field` and `--no-focused-field`
+wins. Layer prices still default to one. The previous delivery is retained
+as `build/openpda-route-weighted.exe`. Training used both CPU modes and
+the mixed and weighted workloads. The trained executable and frozen-profile
+rebuild produced `892122DD…` from profile `8CF9D665…`.
+
+On both pinned boards, default, explicit on and explicit off were tested for
+signals and GND with unit prices and `F.Cu=2`. All 24 outputs and all
+non-timing report fields matched the corresponding previous mode. Both flag
+orders were checked against their expected work counts. Both native test
+profiles passed, including GPU parity. The four N32 suites ran with no field
+flag and reproduced all 48 / 32 / 26 / 13 archived boards. The installed
+binary was also exercised by OpenPDA's Python phase runner without a field
+flag. Its STM32 signals and chained GND boards and counters matched the
+previous binary with focused search explicitly enabled.
+
+Fixed-input DRC retained the same unconnected counts and classes.
+Independently refilled Hades runs finished with seven unconnected items.
+The previous and new runs reported 267 and 275 findings, including 64
+and 72 inherited PTH-pad shorts. Every other class count matched. Both
+binaries reproduced the same phase boards and non-timing reports when
+given the same refilled input `4FD3298F…`.
+
+### Timing and attainable gains
+
+The four-round fixed-input panel recorded median four-phase router totals
+of 11.731 s for the original `cd95218` release, 5.262 s with the new mode
+disabled and 2.330 s with it enabled. Paired speedup was 5.005× over the
+original release and 2.254× over explicit off. In a separate four-round
+panel, the same binary with no field flag took 2.324 s and explicit off
+took 5.204 s. All 96 timed boards matched the pinned hashes and had their
+expected mode-specific work counts.
+
+| Phase, focused mode | Router median s | Pass loop median s | Precomputation inside pass loop, median s |
+|---|---:|---:|---:|
+| STM32 signals | 0.087 | 0.080 | 0.028 |
+| STM32 GND | 0.168 | 0.153 | 0.005 |
+| Hades signals | 1.088 | 0.908 | 0.361 |
+| Hades GND | 0.986 | 0.881 | 0.069 |
+
+The Hades phases together account for 89% of router wall time. Across
+both boards the pass loop accounts for 87%. For each round, let `T` be
+the focused total, `P` the sum of pass-loop wall times, and `B` the
+original release total. Holding other stages fixed, a twofold improvement
+of the whole pass loop would give `B/(T-P+P/2)`, a median **8.85×**
+over release. The 10× budget was **1.173 s**. Achieving it solely through
+the pass loop would require a median **2.35×** acceleration of that loop.
+These are projections. Precompute is already included in passes, and the
+field time summed across workers cannot be added to wall time.
+
+The Hades workflow including KiCad took 14.18 s in one separate run. The
+five router reports (signals, GND, prune and both close-round phases)
+accounted for 3.16 s. The remaining 11.02 s includes external processing,
+I/O and startup. Local data and the per-round calculations are in
+`build/focused-default-release`.

@@ -75,6 +75,12 @@ witness. These conditions depend on the routing request. The four-phase
 speed claims cover the two pinned inputs and the stated flags.
 [Applicability and measurements](PERF_TUNING_LOG.md#eighth-round-applicability-and-weighted-layer-costs-2026-11-28)
 
+Focused CPU search is now the delivery default. A contemporary four-phase
+panel put 87% of router wall time in the pass loop. The remaining tenfold
+budget favors experiments on Hades signals precompute and the Hades GND
+serial connection loop. Compare them under the exact board and outcome
+gates. [Default-mode timings and projections](PERF_TUNING_LOG.md#focused-cpu-default-and-remaining-headroom)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

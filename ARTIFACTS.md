@@ -6,22 +6,24 @@ local files. The manifest records the hashes used for this delivery.
 ## Current delivery
 
 OpenPDA's native routing pipeline uses `build/openpda-route.exe`, built from
-source commit `8d2ba7b` with Clang 23.1.5, AVX2, LTO and PGO. Every copper
-layer defaults to a planar cost multiplier of 1. Add `--layer-cost F.Cu=2`
-for a board that should prefer other layers, and `--focused-field` to enable
-certified CPU search windows. [Layer pricing measurements](PERF_TUNING_LOG.md#matched-four-phase-timings)
+source commit `bc39ae4` with Clang 23.1.5, AVX2, LTO and PGO. CPU routing
+uses certified search windows by default. Use `--no-focused-field` for an
+ordinary-field comparison. Every copper layer defaults to a planar cost
+multiplier of 1. Add `--layer-cost F.Cu=2` to favor other layers.
+[Layer pricing measurements](PERF_TUNING_LOG.md#matched-four-phase-timings)
 
 | Delivery artifact | SHA-256 |
 |---|---|
-| `build/openpda-route.exe` | `8BB2CB1C98E3BE8476839153DB61F4136A492F5C7E3BB24C59AFC10F33E1AF39` |
-| `profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata` | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
-| Native sources and headers | `76F033EFDD9FB109BF404E9F5E2CAB432C4DF729B86E26FC9B28E58DF4514E73` |
+| `build/openpda-route.exe` | `892122DD95D17429BCB2309E3164931C0B34FFE1490C8F293A4D29F4DB9754CB` |
+| `profiles/openpda-focused-default-8cf9d665c506.profdata` | `8CF9D665C506EA6454C268C13D17307C9156655BE4EDEE8F8113555551CCC783` |
+| Native sources and headers | `77172C0DD04B3643751626628E006F10EB8EDCE71154AFDC7132542222CBB4A4` |
 
 Training used `-TrainMixed -TrainFocused` with N32, STM32 and Hades, including
-a `B.Cu=3` workload. Two builds from the frozen profile produced the listed
-executable. The installed entry point reproduced all four default boards below
-and all four `F.Cu=2` focused boards from qualification, including all non-timing
-report fields. [Adoption checks](PERF_TUNING_LOG.md#weighted-cpu-delivery-adoption)
+a `B.Cu=3` workload and explicit ordinary-field runs. The trained executable
+and a rebuild from the frozen profile produced the same binary. With both unit
+prices and `F.Cu=2`, default and explicit on matched the previous focused
+outputs and counters. Explicit off matched the previous ordinary outputs and
+counters. [Delivery checks and headroom](PERF_TUNING_LOG.md#focused-cpu-default-and-remaining-headroom)
 
 | Stable router output | SHA-256 |
 |---|---|
@@ -33,7 +35,9 @@ report fields. [Adoption checks](PERF_TUNING_LOG.md#weighted-cpu-delivery-adopti
 ## Tenfold research build
 
 The round-7 unit-price control from `ee7045c` is retained for performance comparisons.
-The round-8 research copy `build/openpda-route-weighted.exe` has the same bytes as the current delivery.
+The previous delivery from `8d2ba7b` is retained at `build/openpda-route-weighted.exe`
+(`8BB2CB1C98E3BE8476839153DB61F4136A492F5C7E3BB24C59AFC10F33E1AF39`).
+It uses the original opt-in CPU field default.
 
 | Research artifact | SHA-256 |
 |---|---|
@@ -165,7 +169,8 @@ log, but the files are no longer on disk.  The full A/B history is in
 
 | file | purpose | SHA-256 |
 |---|---|---|
-| `openpda-tenfold-r8-48cbd6d1d2ef.profdata` | current weighted CPU delivery | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
+| `openpda-focused-default-8cf9d665c506.profdata` | default-focused CPU delivery | `8CF9D665C506EA6454C268C13D17307C9156655BE4EDEE8F8113555551CCC783` |
+| `openpda-tenfold-r8-48cbd6d1d2ef.profdata` | previous weighted CPU delivery | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
 | `openpda-field-mixed.profdata` | 2026-11-27 N32 and dual-board delivery | `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE` |
 | `openpda-memo-n32.profdata` | 2026-11-26 N32-trained delivery | `F47D315F07D0F88F7E70C0143C42F4B7FC1FE438C9CA485F40DC963BEE0DFB37` |
 | `openpda-clean.profdata` | preceding delivery profile (cleaned source) | `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1` |
@@ -195,7 +200,7 @@ Use the release source commit listed above for these delivery commands.
 
 ```powershell
 # Reproducible delivery from the frozen profile (two builds are byte-identical)
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-focused-default-8cf9d665c506.profdata `
     -Out build/openpda-route.exe -ObjDir build_llvm_final
 
 # Retrain on copied N32 fixtures and the two performance boards (profile will differ;
