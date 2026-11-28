@@ -2035,3 +2035,107 @@ python bench/compare_phases.py --baseline build/openpda-route.exe `
   --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
   --rounds 6 --out-dir build/round6-replay
 ```
+
+## Tenfold exploration, seventh round (2026-11-28)
+
+The incremental control is `7138186` with its frozen mixed PGO and
+`--focused-field`. A trace of its Hades GND phase measured 142.8 ms
+preparing the router's source and target lists in 116 calls. For 122
+successful window certificates, 692 ms went to numeric solves and a
+further 116 ms to constructing and checking trial windows. These times
+come from an instrumented run, separate from the timing panels.
+
+### Retained changes
+
+* Source and target cells often arrive in runs on the same grid row. The
+  first cell gives a contiguous ID interval in which every valid ID maps
+  to the same layer, row and tile. The scan skips further divisions for
+  IDs in that interval, including duplicates and reverse-ordered IDs.
+  Target runs retain their original positions. The solver copies adjacent
+  retained runs together and tests the same exclusion bounds as round six.
+* Prune's item comparisons and reach gate depend on copper of the net
+  under consideration and on fixed zone membership. When a round accepts
+  no edits on that net, the next round can copy its items directly in board
+  order. The verbose gate count includes the rejections the skipped scans
+  would have repeated.
+* Larger nets use the item index for nearby contacts with a one-nanometre
+  query margin for the joint tolerance. Per-round boxes cheaply reject
+  distant items. Two distinct contacted layers suffice to retain a via.
+  Two attached endpoints suffice to retain a segment at least 20 μm long.
+  For other segments prune accumulates the extrema of the original
+  projections. The pad and island connectivity gates are unchanged.
+* After the last routing stage, the current invocation needs grid geometry
+  and the zone map for cleanup. It rebuilds the item index on geometry
+  changes and skips repainting the occupancy grid. Recursive routing cycles
+  construct their own occupancy grids.
+
+### Prototype screens
+
+The two-board screens used the round-6 profile and three or four paired
+rounds. Some early screens overlapped prototype compilation. Numbers below
+describe those screens; the final comparison uses separately trained
+executables and isolated timing runs.
+
+| Candidate family | Median paired speedup vs round 6 | Finding |
+|---|---:|---|
+| Precomputed focused fields with snapshot replay | 1.024× | The Hades signals trace restored three full fields at uncertain traceback steps. A conservative version that resolved uncertainty before the batch measured 0.945×. |
+| A* inside the certified trial with one or four source rectangles | 0.914× / 0.878× | Four rectangles reduced Hades GND work to 8.08 million cells, but computing priorities and preparing rows cost more than the saving. |
+| Feasible direct-path price hints and adaptive budgets | 0.974–1.022× | Local witnesses and recent prices did not give a repeatable aggregate advantage. |
+| Exclude individual tiles or row strips before expansion | 0.968× / 1.002× | Less work in the queue was offset by constructing and applying the masks. |
+| Rotating two-page queue / larger wheel / specialized interior expansion | 0.978× / 0.961× / 1.011× | Retain the existing queue and expansion loop. |
+| Bitmap seed lists, interior-seed removal, via-price bound | 0.951–0.981× | Building the extra masks cost more than skipping the redundant seed expansions. |
+| Initialize only the cropped rows; track the last dirty band | 1.047× / 0.967× | A checked band view measured 1.017× on its own. Retain the fully initialized distance plane. |
+| Skip redundant serial construction of verified precomputed job inputs | 0.994× | The extra provenance checks did not improve the aggregate. |
+| Prune contact checks, active nets and projection extrema | 1.067× | Skipping unchanged nets alone gave 1.029×. |
+| Prune plus scalar terminal runs / AVX2 range batches / AVX2 plus sparse distance view | 1.082× / 1.087× / 1.089× | Retain the portable scalar runs and prune. The alternatives required SIMD dispatch or different distance storage for little additional throughput. |
+
+### Correctness and resource measurements
+
+Both Clang test profiles passed. An independent 550-field differential
+included invalid IDs, duplicated and shuffled terminals, runs across tile
+and layer boundaries, direction masks, zero-cost vias and overflow. Round
+6 and round 7 agreed across **299,851,200 bytes** of complete distance
+planes, work counts and stop prices (SHA-256 `404817EF…`). They matched
+all 500 successful and 50 exhausted cases. A second differential ran 144
+multi-net prune cases, varying zones, dense contact groups, locked copper,
+net selection and cycle counts. The ordered geometry, open counts, prune
+counts and emitted prune messages matched byte for byte (`D15A24CF…`).
+
+Default and focused modes reproduced all four pinned boards. The focused
+field-work counts remained 4,350,500 / 8,039,312 / 70,754,241 / 16,488,902,
+matching round 6. Focused peak working sets were 142.93 / 36.72 / 211.87 /
+129.49 MiB against 140.96 / 37.25 / 212.55 / 130.77 MiB in round 6.
+KiCad unconnected items remained 21 / 4 / 49 / 11, with the same DRC
+classes. Counts of inherited PTH-pad shorts varied on byte-identical boards.
+
+Independent full Hades pipelines both ended at seven unconnected items.
+Round 6 and round 7 reported 267 and 239 findings respectively, including
+64 and 36 inherited PTH-pad shorts. Every other class count matched.
+On the same refilled input `27771809…`, the two focused builds produced
+identical signals/GND boards and non-timing reports, including field work.
+This full pipeline took 15.78 s including KiCad, with router signals and
+GND times of 1.51 and 1.21 s. The previous independent run took 15.10 s.
+Local prototypes and raw gate outputs are under `build/tenfold-r7`.
+
+The N32 functional replays ran the focused option on 194 router
+invocations. All 48 / 32 / 26 / 13 archived boards matched round 6
+byte for byte. The final native sources were retrained with Clang 23.1.5
+using `-TrainMixed -TrainFocused`. Both the training build and the second
+build from the frozen `9766CE12…` profile produced `1454BC63…`.
+
+### Seventh-round interleaved timing
+
+| Fixed phase | Release median s | Round 6 focused median s | Round 7 focused median s | Paired speedup vs round 6 |
+|---|---:|---:|---:|---:|
+| STM32 signals | 0.429 | 0.085 | 0.083 | 1.041× |
+| STM32 GND | 0.633 | 0.176 | 0.165 | 1.072× |
+| Hades signals | 5.654 | 1.114 | 1.074 | 1.029× |
+| Hades GND | 5.073 | 1.129 | 0.976 | 1.164× |
+
+Six rounds gave median four-phase sums of 11.763 / 2.501 / 2.288 s.
+The median paired ratios were 5.101× over release and 1.097× over round 6.
+Hades GND prune took 123 ms in round 6 and 48 ms in round 7. Four separate
+rounds gave 5.110× over release. A direct four-round focused comparison
+gave 1.087× over round 6. In three default-mode rounds the incremental
+gain was 1.020×. The published binary reproduced the pinned STM32 signals
+board in a post-copy smoke test.

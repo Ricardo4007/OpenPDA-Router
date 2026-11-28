@@ -51,6 +51,10 @@ tile corners, and ties across widely separated sources. They also cover
 a clipped search, a full-board source exclusion and an invalid source
 that prevents sealing.
 
+The independent-net prune fixture peels a three-link dead end over
+successive rounds. It also removes a 15 μm redundant piece whose two
+ends lie inside a pad on another net and checks the surviving board order.
+
 ## Suites
 
 | file | covers |

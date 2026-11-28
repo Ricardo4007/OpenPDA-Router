@@ -60,6 +60,12 @@ of every way to leave the trial. A separate full-board exclusion proof
 avoids constructing the target field for a small disconnected source
 component. [Sixth-round data](PERF_TUNING_LOG.md#tenfold-exploration-sixth-round-2026-11-28)
 
+Round seven reduces the cost of preparing terminal tiles and cleaning up
+copper after routing. The focused field retains the same seeds and field
+work as round six. Prune revisits nets with accepted edits and uses the
+spatial index on large nets. The per-net connectivity and island checks
+still decide each change. [Seventh-round data](PERF_TUNING_LOG.md#tenfold-exploration-seventh-round-2026-11-28)
+
 ## 2026-11-27 research memo and execution scope
 
 The control for this investigation was the 2026-11-26 delivery

@@ -1334,39 +1334,54 @@ bool try_terminal_window(const FieldSpec& spec, std::span<const std::int32_t> ta
   const int words = stride * (rows + 2);
   // Bound reusable scratch in a worker, including both target index lists.
   if (columns * rows < 32 || words > 262'144 || targets.size() > 524'288) return false;
-  thread_local std::vector<int> from_source, from_target, target_tiles, seeds;
+  struct TileRun { int tile; std::uint32_t end; };
+  thread_local std::vector<int> from_source, from_target, seeds;
+  thread_local std::vector<TileRun> target_runs;
   from_source.assign(words, kNoTerminal);
   from_target.assign(words, kNoTerminal);
-  target_tiles.clear();
-  target_tiles.reserve(targets.size());
+  target_runs.clear();
   const auto by_layer = make_fast_div(grid.N, grid.cells.size() - 1);
   const auto by_width = make_fast_div(grid.W, grid.N - 1);
-  const auto tile_of = [&](int cell) {
-    if (cell < 0 || static_cast<std::size_t>(cell) >= grid.cells.size()) return -1;
-    const int xy = cell - static_cast<int>(fast_div(by_layer, cell)) * grid.N;
-    const int y = static_cast<int>(fast_div(by_width, xy)), x = xy - y * grid.W;
-    if (x < window.x0 || x > window.x1 || y < window.y0 || y > window.y1) return -1;
-    return ((y - window.y0) / kTraceTile + 1) * stride + (x - window.x0) / kTraceTile + 1;
+  // Items tend to emit consecutive cells on the same row. Every ID in
+  // [first, first+count) shares its layer, row and tile in the clipped window.
+  const auto visit_runs = [&](std::span<const int> cells, auto visit) {
+    for (std::size_t i = 0; i < cells.size();) {
+      const int cell = cells[i++];
+      int tile = -1;
+      if (cell >= 0 && static_cast<std::size_t>(cell) < grid.cells.size()) {
+        const int xy = cell - static_cast<int>(fast_div(by_layer, cell)) * grid.N;
+        const int y = static_cast<int>(fast_div(by_width, xy)), x = xy - y * grid.W;
+        if (x >= window.x0 && x <= window.x1 && y >= window.y0 && y <= window.y1) {
+          const int column = (x - window.x0) / kTraceTile;
+          tile = ((y - window.y0) / kTraceTile + 1) * stride + column + 1;
+          const int first_x = window.x0 + column * kTraceTile;
+          const auto first = static_cast<unsigned>(cell - x + first_x);
+          const auto count = static_cast<unsigned>(std::min(kTraceTile, window.x1 - first_x + 1));
+          while (i < cells.size() && static_cast<unsigned>(cells[i]) - first < count) ++i;
+        }
+      }
+      visit(tile, i);
+    }
   };
   bool have_source = false;
-  for (const int cell : spec.sources) {
-    const int tile = tile_of(cell);
+  visit_runs(spec.sources, [&](int tile, std::size_t) {
     if (tile >= 0) {
       from_source[tile] = 0;
       have_source = true;
     }
-  }
+  });
   if (!have_source) return false;
   terminal_lower_bounds(from_source, stride, rows);
   int nearest = kNoTerminal;
-  for (const int cell : targets) {
-    const int tile = tile_of(cell);
-    target_tiles.push_back(tile);
+  visit_runs(targets, [&](int tile, std::size_t end) {
+    const auto stop = static_cast<std::uint32_t>(end);  // targets.size() is capped above.
+    if (!target_runs.empty() && target_runs.back().tile == tile) target_runs.back().end = stop;
+    else target_runs.push_back({tile, stop});
     if (tile >= 0) {
       from_target[tile] = 0;
       nearest = std::min(nearest, from_source[tile]);
     }
-  }
+  });
   if (nearest == kNoTerminal) return false;
   terminal_lower_bounds(from_target, stride, rows);
   std::uint64_t budget = std::max(1000, nearest + 600);
@@ -1391,13 +1406,16 @@ bool try_terminal_window(const FieldSpec& spec, std::span<const std::int32_t> ta
     // an omitted target or visit a tile immediately outside the rectangle.
     std::uint64_t omitted = UINT64_MAX;
     seeds.clear();
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-      const int tile = target_tiles[i];
-      if (tile < 0) continue;
-      const auto cost = static_cast<unsigned>(from_source[tile]);
-      if (cost <= budget) seeds.push_back(targets[i]);
-      else omitted = std::min<std::uint64_t>(omitted, cost);
+    std::size_t first = 0, keep_from = 0;
+    for (const auto& run : target_runs) {
+      if (run.tile < 0 || static_cast<unsigned>(from_source[run.tile]) > budget) {
+        if (keep_from < first) seeds.insert(seeds.end(), targets.begin() + keep_from, targets.begin() + first);
+        keep_from = run.end;
+        if (run.tile >= 0) omitted = std::min<std::uint64_t>(omitted, from_source[run.tile]);
+      }
+      first = run.end;
     }
+    seeds.insert(seeds.end(), targets.begin() + keep_from, targets.end());
     const auto boundary = [&](int x, int y) {
       const int i = y * stride + x;
       const auto lower = static_cast<std::uint64_t>(from_source[i]) + from_target[i];

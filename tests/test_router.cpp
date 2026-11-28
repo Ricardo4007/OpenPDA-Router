@@ -1385,6 +1385,25 @@ std::vector<std::uint32_t> three_plane_dijkstra(
   return dist;
 }
 
+void test_prune_independent_rounds() {
+  constexpr nm mm = NM_PER_MM;
+  // Only the outermost link of net 1 can be removed in each scan.
+  // Net 2 loses a redundant 15 um piece inside its pad, then stays fixed.
+  Board b = make_board({smd(1, 2 * mm, 3 * mm), smd(2, 2 * mm, 8 * mm),
+                        smd(2, 12 * mm, 8 * mm), track(1, 0, 2 * mm, 3 * mm, 5 * mm, 3 * mm),
+                        track(2, 0, 2 * mm, 8 * mm, 12 * mm, 8 * mm),
+                        track(1, 0, 5 * mm, 3 * mm, 8 * mm, 3 * mm),
+                        track(2, 0, 2 * mm, 8 * mm, 2 * mm + 15'000, 8 * mm),
+                        track(1, 0, 8 * mm, 3 * mm, 11 * mm, 3 * mm)});
+  auto opt = options(0);
+  opt.stitch = false;
+  opt.prune = true;
+  const auto stats = route(b, Rules{}, opt);
+  check(stats.open_before == 0 && stats.open_after == 0 && stats.pruned == 4 &&
+        b.items.size() == 4 && b.items.back().net == 2 && b.items.back().b.x == 12 * mm,
+        "prune removes successive tail links and preserves the other net in board order");
+}
+
 void test_prune_dense_contact_graph() {
   // These coincident rails have a quadratic number of geometry contacts.
   // The inline via has only front-layer contacts and can be removed without
@@ -1643,6 +1662,7 @@ int main() {
   test_prune_keeps_via_plane_path();
   test_prune_removes_isolated_island();
   test_prune_keeps_mid_track_plane();
+  test_prune_independent_rounds();
   test_prune_dense_contact_graph();
   test_first_nets_order();
   test_net_layers_fanout();

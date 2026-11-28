@@ -11,9 +11,9 @@ still uses commit `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
 
 | Research artifact | SHA-256 |
 |---|---|
-| `build/openpda-route-tenfold.exe` | `CB0BFD3B0E78722CCB588D878EA4465BDAB1E9A396F918292B890BCD1E21C32F` |
-| `profiles/openpda-tenfold-r6-10d6262d8b04.profdata` | `10D6262D8B0406CC1D4FC824F342F82912BD34682833D917B4B422EA851594D4` |
-| Working-tree native sources and headers | `E4F547C10716BF48A7D6F358CC785B4A883A1D508DF30042EC6FBD1614A298B4` |
+| `build/openpda-route-tenfold.exe` | `1454BC637A7055A2DFDA4CBCC2FF19F73FEC7766AE9F00C14B96F56D198349CC` |
+| `profiles/openpda-tenfold-r7-9766ce12055d.profdata` | `9766CE12055DF82E2FCADC56FD693C95DCAD49214AF4380A313094B55F7F6DB6` |
+| Working-tree native sources and headers | `E7870979FBDFB45A1E23E8E2A7FBD012620D4D15DFB43B9116D7B8DDB2F41195` |
 
 Use `--focused-field` on the research binary to enable the certified terminal
 windows. The experimental profile was trained on N32, STM32 and Hades with
@@ -21,7 +21,7 @@ windows. The experimental profile was trained on N32, STM32 and Hades with
 frozen profile produced the same binary. This command reproduces it.
 
 ```powershell
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r6-10d6262d8b04.profdata `
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r7-9766ce12055d.profdata `
     -Out build/openpda-route-tenfold.exe -ObjDir build/tenfold-rebuild-obj
 ```
 
@@ -45,7 +45,11 @@ The fifth research build, from `3d508ed`, is retained as
 `build/openpda-route-tenfold-r5.exe` (`066AA7E5F5CEE757ED3E7B89C04146047DE9EA9FF8D87830582A5D844748162B`).
 Its frozen profile is `profiles/openpda-tenfold-r5-ad34dc517622.profdata`
 (`AD34DC517622D0FE81B00AD7571D47CF64CA9E901BBBACDC5AFD41CFFDE60A22`).
-The [sixth-round log](PERF_TUNING_LOG.md#tenfold-exploration-sixth-round-2026-11-28)
+The sixth research build, from `7138186`, is retained as
+`build/openpda-route-tenfold-r6.exe` (`CB0BFD3B0E78722CCB588D878EA4465BDAB1E9A396F918292B890BCD1E21C32F`).
+Its frozen profile is `profiles/openpda-tenfold-r6-10d6262d8b04.profdata`
+(`10D6262D8B0406CC1D4FC824F342F82912BD34682833D917B4B422EA851594D4`).
+The [seventh-round log](PERF_TUNING_LOG.md#tenfold-exploration-seventh-round-2026-11-28)
 records the current comparisons, correctness checks and alternative prototypes.
 
 ## Current delivery

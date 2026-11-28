@@ -6909,6 +6909,9 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
   // idle via that changes no layer.  Both are real DRC `track_dangling` /
   // `via_dangling` findings, so they are removed (or trimmed back to the last
   // attachment point) before the board is reported.
+  // Prune and the remaining connectivity checks read item geometry and zone
+  // membership. They only need the dimensions and pitch of this grid.
+  // Each subsequent routing cycle constructs its own occupancy planes.
   auto prune_dead = [&](bool per_net_prune) {
     // The per-net gate is the one that can remove dangling copper without
     // throwing away every other net's cleanup.  It is restricted to the last
@@ -6986,7 +6989,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           if (!drop[i]) kept.push_back(board.items[i]);
         board.items.swap(kept);
         index.build(board.items, 2 * NM_PER_MM);
-        build(grid, board.items, rules);
+
         refresh_all();
         stats.pruned += static_cast<std::uint64_t>(removed);
         if (options.verbose)
@@ -7013,22 +7016,28 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       bool ready = false;
     };
 
+    std::unordered_set<std::uint32_t> changed_nets, previous;
+    std::unordered_map<std::uint32_t, std::size_t> previous_rejections;
     for (int round = 0; round < 8; ++round) {
       if (Clock::now() > deadline) break;
+      previous.swap(changed_nets);
+      changed_nets.clear();
+      // Each contact and reach signature is local to one net. An unchanged
+      // net would repeat the same scan, including the same rejected edits.
+      for (auto& [net, count] : previous_rejections) {
+        if (!previous.contains(net)) blocked_by_gate += count;
+        else count = 0;
+      }
+      const auto active = [&](std::uint32_t net) { return round == 0 || previous.contains(net); };
       int changed = 0;
       std::vector<Item> kept;
       kept.reserve(board.items.size());
-      // The prune only ever compares an item with its *own* net, so iterate
-      // that net's item list directly instead of running a 2 mm spatial query
-      // for every item on every round.  On the 4-layer board this is the
-      // difference between ~18 s and a fraction of a second, and the candidate
-      // set is a superset of the query result (far items fail the exact
-      // distance tests unchanged).
+      // Keep board order within each active net for the connectivity gate.
       std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> by_net;
       by_net.reserve(board.net_names.size());
       for (std::uint32_t i = 0; i < board.items.size(); ++i) {
         const std::uint32_t n = board.items[i].net;
-        if (n != 0) by_net[n].push_back(i);
+        if (n != 0 && active(n)) by_net[n].push_back(i);
       }
       std::unordered_map<std::uint32_t, NetState> state;
       state.reserve(by_net.size());
@@ -7169,6 +7178,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           } else {
             st.alive[slot] = 1;
           }
+          ++previous_rejections[it.net];
           ++blocked_by_gate;
           return false;
         }
@@ -7178,6 +7188,10 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       };
 
 
+      std::vector<Rect> boxes;
+      boxes.reserve(board.items.size());
+      for (const Item& item : board.items) boxes.push_back(geom::bbox(item));
+      std::vector<std::uint32_t> nearby;
       static const std::vector<std::uint32_t> kNoItems;
       for (std::uint32_t i = 0; i < board.items.size(); ++i) {
         const Item it = board.items[i];
@@ -7185,13 +7199,16 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         // net are exactly what DRC then reports, and pruning is connectivity
         // neutral by construction (a piece is only removed when nothing holds
         // it, and only trimmed back to a real attachment).
-        if (!can_edit(it)) {
+        if (!can_edit(it) || !active(it.net)) {
           kept.push_back(it);
           continue;
         }
         const auto net_items = by_net.find(it.net);
-        const std::vector<std::uint32_t>& near =
-            net_items == by_net.end() ? kNoItems : net_items->second;
+        const auto& group = net_items == by_net.end() ? kNoItems : net_items->second;
+        const bool spatial = group.size() > 48;
+        // The joint test accepts anchors up to one nanometre outside copper.
+        if (spatial) index.query(boxes[i], 1, nearby);
+        const auto& near = spatial ? nearby : group;
 
         if (it.kind == Kind::Via) {
           // An "idle" via holds fewer than two same-net contacts (or a pour
@@ -7209,7 +7226,10 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           for (const auto oi : near) {
             const Item& o = board.items[oi];
             if (oi == i || o.net != it.net) continue;
-            if (geom::touches(it, o)) contact |= o.layer_mask;
+            if (geom::touches(it, o)) {
+              contact |= o.layer_mask;
+              if (std::popcount(contact) >= 2) break;
+            }
           }
           // Every copper layer, not just F/B: on a four-layer board a via may
           // hold on an inner pour only, and the old check removed it.
@@ -7220,6 +7240,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             // the via can be a pad's only link to a plane.  The signature gate
             // keeps it in either case.
             if (accept_change(i, it, nullptr)) {
+              changed_nets.insert(it.net);
               ++changed;
               continue;
             }
@@ -7234,6 +7255,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         const double l2 = dx * dx + dy * dy;
         if (l2 <= 1.0) {
           if (accept_change(i, it, nullptr)) {
+            changed_nets.insert(it.net);
             ++changed;
             continue;
           }
@@ -7241,11 +7263,15 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           continue;
         }
 
-        std::vector<double> ts;
+        double t0 = 1.0, t1 = 0.0;
+        const auto attach = [&](double t) {
+          t0 = std::min(t0, t);
+          t1 = std::max(t1, t);
+        };
         for (const auto& [p, t] : {std::pair<Pt, double>{it.a, 0.0},
                                    std::pair<Pt, double>{it.b, 1.0}}) {
           if (island_here(it.net, layer, p)) {
-            ts.push_back(t);
+            attach(t);
             continue;
           }
           for (const auto oi : near) {
@@ -7253,8 +7279,10 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             if (oi == i || o.net != it.net || !o.on_layer(layer)) continue;
             // `touches` is the geometric joint test; a pad/via centre counts
             // because its copper reaches the point.
+            const Rect& b = boxes[oi];
+            if (p.x < b.x0 || p.x > b.x1 || p.y < b.y0 || p.y > b.y1) continue;
             if (geom::point_distance(o, p) <= kEps) {
-              ts.push_back(t);
+              attach(t);
               break;
             }
           }
@@ -7265,9 +7293,13 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         // this segment), a T-joint and a parallel overlap; `touches` already
         // includes both copper radii, so a track that only meets this one at its
         // rim still counts.
-        const Rect mine = geom::bbox(it);
+        if (t0 == 0.0 && t1 == 1.0 && std::sqrt(l2) >= kMinStub) {
+          kept.push_back(it);
+          continue;
+        }
+        const Rect mine = boxes[i];
         const auto add_projection = [&](Pt q) {
-          ts.push_back(std::clamp(
+          attach(std::clamp(
               (static_cast<double>(q.x - it.a.x) * dx +
                static_cast<double>(q.y - it.a.y) * dy) / l2,
               0.0, 1.0));
@@ -7275,7 +7307,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         for (const auto oi : near) {
           const Item& o = board.items[oi];
           if (oi == i || o.net != it.net || !o.on_layer(layer)) continue;
-          if (!geom::bbox(o).overlaps(mine)) continue;
+          if (!boxes[oi].overlaps(mine)) continue;
           // `touches` only checks anchor points; two segments crossing in their
           // middles need the exact segment distance as well.
           bool copper_touch = geom::touches(it, o);
@@ -7286,18 +7318,18 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           if (o.kind == Kind::Segment) add_projection(o.b);
         }
 
-        if (ts.empty()) {
+        if (t0 > t1) {
           if (accept_change(i, it, nullptr)) {
+            changed_nets.insert(it.net);
             ++changed;
             continue;
           }
           kept.push_back(it);
           continue;
         }
-        const double t0 = *std::min_element(ts.begin(), ts.end());
-        const double t1 = *std::max_element(ts.begin(), ts.end());
         if ((t1 - t0) * std::sqrt(l2) < kMinStub) {
           if (accept_change(i, it, nullptr)) {
+            changed_nets.insert(it.net);
             ++changed;
             continue;
           }
@@ -7314,6 +7346,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
           piece.uid = 0;
           if (accept_change(i, it, &piece)) {
             kept.push_back(piece);
+            changed_nets.insert(it.net);
             ++changed;
             continue;
           }
@@ -7326,7 +7359,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       stats.pruned += static_cast<std::uint64_t>(changed);
       board.items.swap(kept);
       index.build(board.items, 2 * NM_PER_MM);
-      build(grid, board.items, rules);
+
     }
     if (stats.pruned != 0 && options.verbose)
       log("prune: removed or trimmed " + std::to_string(stats.pruned) + " dead item(s)");
@@ -7354,7 +7387,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
             merged.push_back(it);
         board.items.swap(merged);
         index.build(board.items, 2 * NM_PER_MM);
-        build(grid, board.items, rules);
+
         refresh_all();
         log("prune: restored " + std::to_string(worse_nets.size()) +
             " net(s) whose copper was load-bearing");
@@ -7371,7 +7404,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
               std::to_string(after_by_net[n]));
       board.items = prune_snapshot;
       index.build(board.items, 2 * NM_PER_MM);
-      build(grid, board.items, rules);
+
       refresh_all();
       stats.pruned = 0;
       log("prune: reverted, it opened " + std::to_string(after_total - prune_before) +
@@ -7408,9 +7441,9 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
         failed = true;
         log(std::string("cycle stopped: ") + e.what());
       }
-      // The nested call rebuilt its own grid and index; these views are stale.
+      // Reindex the nested cycle's geometry before comparing the two boards.
       index.build(board.items, 2 * NM_PER_MM);
-      build(grid, board.items, rules);
+
       for (const auto n : selected) refresh_clusters(n);
       const Score after = score_board_all();
       // Stage timers and field CPU are work that really happened, so they are
@@ -7437,7 +7470,7 @@ RouteStats route(Board& board, const Rules& rules, const RouteOptions& options) 
       if (failed || after.open >= before.open || after.violations > before.violations) {
         board.items = snap;
         index.build(board.items, 2 * NM_PER_MM);
-        build(grid, board.items, rules);
+
         for (const auto n : selected) refresh_clusters(n);
       } else {
         stats.routes += sub_stats.routes;
