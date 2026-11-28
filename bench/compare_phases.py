@@ -29,13 +29,15 @@ def comparable(report):
     return result
 
 
-def route(exe, phase, source, directory, focused=False, layer_costs=()):
+def route(exe, phase, source, directory, focused=False, layer_costs=(), *, unfocused=False):
     board, scope = phase.split("_")
     target = directory / f"{phase}.kicad_pcb"
     report = directory / f"{phase}.json"
     flags = []
     if focused:
         flags.append("--focused-field")
+    elif unfocused:
+        flags.append("--no-focused-field")
     for cost in layer_costs:
         flags.extend(["--layer-cost", cost])
     if board == "hades":
@@ -52,7 +54,7 @@ def route(exe, phase, source, directory, focused=False, layer_costs=()):
     return target, info, elapsed
 
 
-def benchmark(binaries, out, rounds, focused_candidates=(), layer_costs=()):
+def benchmark(binaries, out, rounds, focused_candidates=(), layer_costs=(), unfocused_candidates=()):
     for path, expected in INPUTS.items():
         if sha256(path) != expected:
             raise ValueError(f"Unexpected fixture SHA-256 for {path}")
@@ -77,6 +79,7 @@ def benchmark(binaries, out, rounds, focused_candidates=(), layer_costs=()):
         "input_sha256": {k: sha256(p) for k, p in seeds.items()},
         "reference_sha256": {p: pair[0] for p, pair in expected.items()},
         "focused_candidates": sorted(focused_candidates),
+        "unfocused_candidates": sorted(unfocused_candidates),
         "layer_costs": list(layer_costs),
     }
     (out / "inputs.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -93,13 +96,14 @@ def benchmark(binaries, out, rounds, focused_candidates=(), layer_costs=()):
                     directory = out / f"round-{index + 1}" / name
                     directory.mkdir(parents=True, exist_ok=True)
                     focused = name in focused_candidates
+                    unfocused = name in unfocused_candidates
                     target, report, process_s = route(binaries[name], phase, seeds[phase], directory,
-                                                      focused, layer_costs)
+                                                      focused, layer_costs, unfocused=unfocused)
                     wanted_hash, wanted = expected[phase]
                     actual = comparable(report)
                     differences = sorted(k for k in wanted.keys() | actual.keys()
                                          if wanted.get(k) != actual.get(k))
-                    if focused and "field_relaxations" in differences:
+                    if (focused or unfocused) and "field_relaxations" in differences:
                         differences.remove("field_relaxations")
                     actual_hash = sha256(target)
                     sample = {"round": index + 1, "phase": phase, "candidate": name,
@@ -147,6 +151,8 @@ def main():
     ap.add_argument("--candidate", nargs=2, action="append", required=True, metavar=("NAME", "EXE"))
     ap.add_argument("--focused-candidate", action="append", default=[], metavar="NAME",
                     help="enable --focused-field for this candidate and compare all outcome counters")
+    ap.add_argument("--unfocused-candidate", action="append", default=[], metavar="NAME",
+                    help="pass --no-focused-field to this candidate and compare all outcome counters")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--rounds", default=3, type=int)
     ap.add_argument("--layer-cost", action="append", default=[], metavar="LAYER=N",
@@ -162,10 +168,13 @@ def main():
     for path in binaries.values():
         if not path.is_file():
             ap.error(f"missing executable {path}")
-    if set(args.focused_candidate) - (binaries.keys() - {"baseline"}):
-        ap.error("--focused-candidate must name an existing --candidate")
+    focused, unfocused = set(args.focused_candidate), set(args.unfocused_candidate)
+    if (focused | unfocused) - (binaries.keys() - {"baseline"}):
+        ap.error("field mode must name an existing --candidate")
+    if focused & unfocused:
+        ap.error("choose one field mode per candidate")
     results = benchmark(binaries, args.out_dir.resolve(), args.rounds, args.focused_candidate,
-                        args.layer_cost)
+                        args.layer_cost, args.unfocused_candidate)
     for name, data in results.items():
         print(f"{name}: {data['median_total_speedup']:.3f}x four-phase median paired speedup")
 

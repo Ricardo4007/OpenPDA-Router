@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <string>
@@ -72,7 +73,7 @@ struct Args {
   bool gnd_no_rip = false;
   bool via_anywhere = false;
   bool no_stitch = false;
-  bool focused_field = false;
+  std::optional<bool> focused_field;
   bool stitch_source_proof = false;
   bool no_prune = false;
   bool self_check = false;
@@ -146,7 +147,7 @@ struct Args {
       "openpda-route --board IN.kicad_pcb --output OUT.kicad_pcb --phase signals|gnd\n"
       "             [--report FILE.json] [--time-budget S] [--passes N]\n"
       "             [--stagnant N] [--threads N] [--nets A,B] [--no-rip]\n"
-      "             [--stitch-source-proof] [--focused-field]\n"
+      "             [--stitch-source-proof] [--focused-field | --no-focused-field]\n"
       "             [--quiet] [--verbose]   (full reference: CLI.md)\n"
       "  grid:      --grid MM --clearance MM\n"
       "  rules:     --track-width MM --via-diameter MM --via-drill MM\n"
@@ -532,6 +533,7 @@ int main(int argc, char** argv) {
     else if (k == "--via-anywhere") a.via_anywhere = true;
     else if (k == "--no-stitch") a.no_stitch = true;
     else if (k == "--focused-field") a.focused_field = true;
+    else if (k == "--no-focused-field") a.focused_field = false;
     else if (k == "--stitch-source-proof") a.stitch_source_proof = true;
     else if (k == "--no-prune") a.no_prune = true;
     else if (k == "--prune-only") a.prune_only = true;
@@ -1064,7 +1066,7 @@ int main(int argc, char** argv) {
     opt.rip_pen = (a.phase == "gnd" && !a.rip_pen_set) ? 600u : a.rip_pen;
     opt.repair_budget = a.repair_budget;
     opt.stitch = !a.no_stitch;
-    opt.focused_field = a.focused_field;
+    if (a.focused_field.has_value()) opt.focused_field = *a.focused_field;
     opt.stitch_source_proof = a.stitch_source_proof;
     opt.prune = !a.no_prune;
     opt.self_check = a.self_check;

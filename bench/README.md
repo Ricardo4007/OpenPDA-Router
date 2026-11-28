@@ -47,6 +47,13 @@ and checks board bytes and non-timing report fields on every run.
 raw router and process times, and `summary.json` gives paired per-phase and
 four-phase speedups. Use `perf_bench.py` for the KiCad DRC and refill gate.
 
+Omitting a mode flag exercises each executable's own default. To compare
+the current CPU default against the ordinary field on the same executable,
+use `--candidate off build/openpda-route.exe --unfocused-candidate off`.
+Use `--focused-candidate NAME` to explicitly enable the mode on a candidate.
+For either explicit mode the comparison checks board hashes and routing
+outcomes and records the actual `field_relaxations` for each run.
+
 - `perf_bench.py` — two-board entry above.
 - `hades_route.py` — full Hades chain: strip, signals, GND, refill, DRC,
   optional post-refill prune, close rounds.  `--router` selects the binary.

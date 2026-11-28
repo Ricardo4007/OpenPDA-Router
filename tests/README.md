@@ -49,7 +49,10 @@ and grid pitch while comparing every emitted cell with the direct scan.
 The focused-field tests check competing via and planar routes, displaced
 tile corners, and ties across widely separated sources. They also cover
 a clipped search, a full-board source exclusion and an invalid source
-that prevents sealing.
+that prevents sealing. A default-constructed `RouteOptions` enables the
+focused CPU mode. For a CLI regression, compare the default against an
+explicit `--focused-field` using identical boards and all counters.
+Compare `--no-focused-field` against the previous ordinary-mode results.
 
 The independent-net prune fixture peels a three-link dead end over
 successive rounds. It also removes a 15 μm redundant piece whose two

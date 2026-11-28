@@ -87,7 +87,8 @@ use.
 | `--gnd-rip` | accepted, no effect | kept for compatibility; GND ripping is the default |
 | `--no-stitch` | off | skip the final free-bridge pass |
 | `--stitch-source-proof` | off | check the source component before a final stitch repair. A component exhausted within 4,096 cells and disjoint from every target can skip the weighted field. An inconclusive check runs the ordinary field. Field counters measure the searches actually executed. |
-| `--focused-field` | off | Use distances to both source and target tiles to bound CPU searches during serial routing and repair. Accept a local result only when every omitted target and every route leaving the window costs more. The search keeps all equal-cost routes and uses the ordinary field if the proof is inconclusive. A bounded source-component check can also prove a full-board request unreachable. Such a proof settles zero weighted cells. |
+| `--focused-field` | on for CPU routing | Use distances to both source and target tiles to bound searches during serial routing and repair. Accept a local result only when every omitted target and every route leaving the window costs more. The search keeps all equal-cost routes and uses the ordinary field if the proof is inconclusive. A bounded source-component check can also prove a full-board request unreachable. Such a proof settles zero weighted cells. |
+| `--no-focused-field` | off | Use the ordinary CPU field for comparisons. If both field flags are supplied, the last one wins. Compare `field_relaxations` within the same mode. |
 
 On the tenfold research branch, the default CPU final-stitch path can also
 certify an unreachable source and enumerate the complete target-reachable

@@ -1135,6 +1135,7 @@ void test_large_field_handoff() {
 }
 
 void test_focused_field_certificate() {
+  check(RouteOptions{}.focused_field, "new route options enable the certified CPU window");
   Grid grid = make_grid(32 * NM_PER_MM, 22 * NM_PER_MM, 100'000, Rules{}, 2);
   std::ranges::fill(grid.cells, 0u);
   std::ranges::fill(grid.via_ok, 1);
