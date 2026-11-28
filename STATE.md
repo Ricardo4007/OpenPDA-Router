@@ -1,7 +1,6 @@
 # OpenPDA-Router - current state
 
-更新：2026-11-20。本文件是压缩后的工作状态；性能 backlog 见
-`PERF_BACKLOG.md`，逐次测量见 `PERF_TUNING_LOG.md`。
+当前交付（2026-11-28）为支持逐层走线代价的 `build/openpda-route.exe`，原生源码提交为 `8d2ba7b`。完整哈希、冻结 PGO 和复现命令见 [交付清单](ARTIFACTS.md#current-delivery)。下文保留 2026-11-20 及以前的工作记录。
 
 ## 交付态（2026-11-19 起）
 

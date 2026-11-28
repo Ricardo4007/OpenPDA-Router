@@ -216,6 +216,8 @@ build\openpda-route.exe `
     --report report_gnd.json
 ```
 
+各铜层的默认走线代价均为 1。需要给顶层留出空间时，可在相应的布线命令中加上 `--focused-field --layer-cost F.Cu=2`。这样顶层直走和斜走的代价翻倍，过孔仍按 `--via-cost` 计价。可重复使用 `--layer-cost` 设置其他层。
+
 **进阶示例（Agent 分区、分策略渐进式细粒度布线流）**：
 
 ```powershell

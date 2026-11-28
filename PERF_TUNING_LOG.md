@@ -1276,8 +1276,8 @@ The [artifact manifest](ARTIFACTS.md#tenfold-research-build) contains the full
 hashes and rebuild command.
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
-  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/tenfold-replay
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
+  --candidate trial build/openpda-route-tenfold-r1.exe --rounds 6 --out-dir build/tenfold-replay
 ```
 
 | Fixed phase | Release median s | Trial median s | Median paired speedup | Peak working set, release → trial MiB |
@@ -1432,9 +1432,9 @@ and `same-refill/summary.json` under `build/tenfold-round2-1795749329676`.
 ### Final interleaved benchmark
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate previous build/openpda-route-tenfold-r1.exe `
-  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round2-replay
+  --candidate trial build/openpda-route-tenfold-r2.exe --rounds 6 --out-dir build/round2-replay
 ```
 
 | Phase | Release median s | Round 1 median s | Round 2 median s | Speedup vs round 1 | Speedup vs release |
@@ -1603,9 +1603,9 @@ reproduced the pinned STM32 signals board in a post-copy smoke run. The
 three-binary and confirmation results are in `final-ab` and `confirm`:
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate previous build/openpda-route-tenfold-r2.exe `
-  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round3-replay
+  --candidate trial build/openpda-route-tenfold-r3.exe --rounds 6 --out-dir build/round3-replay
 ```
 
 ## Tenfold exploration, fourth round (2026-11-27)
@@ -1727,9 +1727,9 @@ in the two comparison windows account for much of the spread.
 Run the three-executable gate from the repository root with a fresh output directory.
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate previous build/openpda-route-tenfold-r3.exe `
-  --candidate trial build/openpda-route-tenfold.exe --rounds 6 --out-dir build/round4-replay
+  --candidate trial build/openpda-route-tenfold-r4.exe --rounds 6 --out-dir build/round4-replay
 ```
 
 ### Cross-field distance repair experiment
@@ -1906,9 +1906,9 @@ quality outcomes, and every work counter except `field_relaxations`.
 To reproduce the comparison in a fresh directory, run
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate r4 build/openpda-route-tenfold-r4.exe `
-  --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
+  --candidate focused build/openpda-route-tenfold-r5.exe --focused-candidate focused `
   --rounds 6 --out-dir build/round5-replay
 ```
 
@@ -2030,9 +2030,9 @@ published binary also reproduced the STM32 signals output and its
 To reproduce the time and board comparisons in a fresh directory, run
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate r5 build/openpda-route-tenfold-r5.exe --focused-candidate r5 `
-  --candidate focused build/openpda-route-tenfold.exe --focused-candidate focused `
+  --candidate focused build/openpda-route-tenfold-r6.exe --focused-candidate focused `
   --rounds 6 --out-dir build/round6-replay
 ```
 
@@ -2258,8 +2258,24 @@ and both candidates and records it in `inputs.json`. Use a fresh output
 directory. Local audit data are under `build/tenfold-r8-weighted`.
 
 ```powershell
-python bench/compare_phases.py --baseline build/openpda-route.exe `
+python bench/compare_phases.py --baseline build/openpda-route-release-cd95218.exe `
   --candidate r7 build/openpda-route-tenfold.exe --focused-candidate r7 `
   --candidate weighted build/openpda-route-weighted.exe --focused-candidate weighted `
   --layer-cost F.Cu=2 --rounds 4 --out-dir build/weighted-price-replay
 ```
+
+### Weighted CPU delivery adoption
+
+The approved round-8 executable from `8d2ba7b` is installed at
+`build/openpda-route.exe`, SHA-256 `8BB2CB1C…`. The original tenfold
+baseline is archived at `build/openpda-route-release-cd95218.exe`
+(`F4531B7D…`). Historical replay commands above use that archive.
+
+After installation, both pinned boards were routed through signals and GND
+using default options for the field search and layer prices, then with
+`--focused-field --layer-cost F.Cu=2`. All eight outputs matched the
+corresponding qualified boards and all non-timing report fields, with zero
+router-created violations. OpenPDA's own Python native phase runner also
+produced the same STM32 signals and chained GND boards and non-timing
+reports as the previous delivery. Adoption logs are local under
+`build/adopt-weighted-delivery`.

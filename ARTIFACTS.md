@@ -3,12 +3,37 @@
 Updated 2026-11-28. The executable, frozen profile and board fixtures are
 local files. The manifest records the hashes used for this delivery.
 
+## Current delivery
+
+OpenPDA's native routing pipeline uses `build/openpda-route.exe`, built from
+source commit `8d2ba7b` with Clang 23.1.5, AVX2, LTO and PGO. Every copper
+layer defaults to a planar cost multiplier of 1. Add `--layer-cost F.Cu=2`
+for a board that should prefer other layers, and `--focused-field` to enable
+certified CPU search windows. [Layer pricing measurements](PERF_TUNING_LOG.md#matched-four-phase-timings)
+
+| Delivery artifact | SHA-256 |
+|---|---|
+| `build/openpda-route.exe` | `8BB2CB1C98E3BE8476839153DB61F4136A492F5C7E3BB24C59AFC10F33E1AF39` |
+| `profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata` | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
+| Native sources and headers | `76F033EFDD9FB109BF404E9F5E2CAB432C4DF729B86E26FC9B28E58DF4514E73` |
+
+Training used `-TrainMixed -TrainFocused` with N32, STM32 and Hades, including
+a `B.Cu=3` workload. Two builds from the frozen profile produced the listed
+executable. The installed entry point reproduced all four default boards below
+and all four `F.Cu=2` focused boards from qualification, including all non-timing
+report fields. [Adoption checks](PERF_TUNING_LOG.md#weighted-cpu-delivery-adoption)
+
+| Stable router output | SHA-256 |
+|---|---|
+| STM32 signals | `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9` |
+| STM32 GND | `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3` |
+| Hades signals | `1DFAB4B437DB1E140BD47C1016CC43988A9FF88D1537F9EA2C15252448808D04` |
+| Hades GND | `60C8BE644FF002A188B0578316677FE8D4DB6894AA7A20C997AF38CF17F0B7A8` |
+
 ## Tenfold research build
 
-The standard research executable is the round-7 build from `ee7045c`.
-The working sources on `codex/tenfold-routing-exploration` also support
-the weighted CPU build described below. The OpenPDA pipeline uses the
-release from `cd952181468720ec6c84ee51c4e25eba9801d9bd` on `master`.
+The round-7 unit-price control from `ee7045c` is retained for performance comparisons.
+The round-8 research copy `build/openpda-route-weighted.exe` has the same bytes as the current delivery.
 
 | Research artifact | SHA-256 |
 |---|---|
@@ -53,51 +78,20 @@ Its frozen profile is `profiles/openpda-tenfold-r6-10d6262d8b04.profdata`
 The [seventh-round log](PERF_TUNING_LOG.md#tenfold-exploration-seventh-round-2026-11-28)
 records the current comparisons, correctness checks and alternative prototypes.
 
-### Weighted CPU research build
+## 2026-11-27 delivery
 
-Use `build/openpda-route-weighted.exe` with `--focused-field` and, for
-example, `--layer-cost F.Cu=2`. The executable also accepts unit prices.
-Round 7 retains the standard research entry point after the unit-price
-comparisons. Both builds route the benchmark boards with identical geometry
-when given the same prices. [Scope and timings](PERF_TUNING_LOG.md#eighth-round-applicability-and-weighted-layer-costs-2026-11-28)
-
-| Weighted research artifact | SHA-256 |
-|---|---|
-| `build/openpda-route-weighted.exe` | `8BB2CB1C98E3BE8476839153DB61F4136A492F5C7E3BB24C59AFC10F33E1AF39` |
-| `profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata` | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
-| Working-tree native sources and headers | `76F033EFDD9FB109BF404E9F5E2CAB432C4DF729B86E26FC9B28E58DF4514E73` |
-
-Training used `-TrainMixed -TrainFocused`, including an additional
-`B.Cu=3` workload. The trained executable and the frozen-profile
-rebuild were byte-identical. Rebuild with
-
-```powershell
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata `
-    -Out build/openpda-route-weighted.exe -ObjDir build/weighted-rebuild-obj
-```
-
-## Current delivery
-
-- Executable `build/openpda-route.exe`, SHA-256
+- Archived executable `build/openpda-route-release-cd95218.exe` from `cd95218`, SHA-256
   `F4531B7DB0447996CD5E754A28D739C88B6B5589F6F1C13451ED001C9303B4BA`.
 - Frozen profile `profiles/openpda-field-mixed.profdata`, SHA-256
   `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE`.
   Training combined the N32 functional workload with STM32 and Hades.
 - Source hash `ACCBB59FFBBB1852BE9E595F5F946E336B654886E7453BD6F02B040EB3F58B19`.
-  Clang 23.1.5 `clang-cl /O2 /MT /arch:AVX2 -flto`. Rebuild from the frozen
-  profile with the command below. Two independent builds reproduced the executable.
+  Clang 23.1.5 `clang-cl /O2 /MT /arch:AVX2 -flto`. Two independent builds from this frozen profile reproduced the executable.
 - Default mode preserved every stable board hash and non-timing report field.
   The optional `--stitch-source-proof` preserved the same boards and outcomes
   and reduced field-work counters where the proof succeeded. Both Clang test
   profiles passed GPU parity. Four N32 functional replays passed with KiCad 10.0.8.
   [Paired timings and DRC results](PERF_TUNING_LOG.md#retrain-and-four-phase-comparison)
-
-| Stable router output | SHA-256 |
-|---|---|
-| STM32 signals | `A62C1C1324ADB94DE6E9E38F55A50A6D9CC0BA13BEB89F776E12A697F11902B9` |
-| STM32 GND | `11F399635DED4F1F23CF9C078FF76DD4EECA227216BC5BCCFD8C38A172D611B3` |
-| Hades signals | `1DFAB4B437DB1E140BD47C1016CC43988A9FF88D1537F9EA2C15252448808D04` |
-| Hades GND | `60C8BE644FF002A188B0578316677FE8D4DB6894AA7A20C997AF38CF17F0B7A8` |
 
 ## 2026-11-26 delivery
 
@@ -171,7 +165,8 @@ log, but the files are no longer on disk.  The full A/B history is in
 
 | file | purpose | SHA-256 |
 |---|---|---|
-| `openpda-field-mixed.profdata` | current N32 and dual-board delivery | `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE` |
+| `openpda-tenfold-r8-48cbd6d1d2ef.profdata` | current weighted CPU delivery | `48CBD6D1D2EF27A0500B4C307FBFF2E8BE04EBC29D59E8913EA3D30E44B340A5` |
+| `openpda-field-mixed.profdata` | 2026-11-27 N32 and dual-board delivery | `802930C5544C70E3F4335AB3215A2B99FC14B727255D6CD0148508180F6E20BE` |
 | `openpda-memo-n32.profdata` | 2026-11-26 N32-trained delivery | `F47D315F07D0F88F7E70C0143C42F4B7FC1FE438C9CA485F40DC963BEE0DFB37` |
 | `openpda-clean.profdata` | preceding delivery profile (cleaned source) | `7BDFB575BFB8FF298748D37C962D0357BAD778DAB0474A2ED1AFD5277AC96EA1` |
 | `openpda-b3.profdata` | Batch 3 profile (previous delivery) | `2ECC0F930F1D71758A6F182F325854E5CA19EFA4AEA8BA2AE11F05E0FF994781` |
@@ -182,7 +177,8 @@ log, but the files are no longer on disk.  The full A/B history is in
 
 Older historical binaries (`openpda-route-llvm*`, `-o3*`, `-gcc*`, etc.) are
 not retained on disk after the cleanup; the values above are the durable record.
-Do not use any historical binary for A/B or delivery.
+Use the archived `openpda-route-release-cd95218.exe` as the original-release
+control when reproducing the tenfold comparisons.
 
 ## Benchmark fixtures
 
@@ -199,12 +195,12 @@ Use the release source commit listed above for these delivery commands.
 
 ```powershell
 # Reproducible delivery from the frozen profile (two builds are byte-identical)
-pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-field-mixed.profdata `
-    -Out build/openpda-route-final.exe -ObjDir build_llvm_final
+pwsh -File build/build_llvm.ps1 -Profile profiles/openpda-tenfold-r8-48cbd6d1d2ef.profdata `
+    -Out build/openpda-route.exe -ObjDir build_llvm_final
 
 # Retrain on copied N32 fixtures and the two performance boards (profile will differ;
 # record the new profile hash and binary SHA together)
-pwsh -File build/build_llvm.ps1 -TrainMixed -Out build/openpda-route-merged.exe `
+pwsh -File build/build_llvm.ps1 -TrainMixed -TrainFocused -Out build/openpda-route-retrained.exe `
     -ObjDir build_llvm_merged
 
 pwsh -File build/build_tests_llvm.ps1 -OutDir build/clang-tests-final-lto

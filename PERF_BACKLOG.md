@@ -3,7 +3,8 @@
 ## Tenfold runtime exploration (2026-11-27)
 
 The starting point is commit `cd952181468720ec6c84ee51c4e25eba9801d9bd`
-and its mixed-PGO release `F4531B7D…`. Measure the four standard CPU phases
+and its mixed-PGO release `F4531B7D…`, archived as
+`build/openpda-route-release-cd95218.exe`. Measure the four standard CPU phases
 on fixed inputs. For each paired round, divide the sum of the four control
 times by the sum of the four candidate times. The tenfold target is 10.0
 on the median of these ratios. Report every phase alongside the aggregate.
