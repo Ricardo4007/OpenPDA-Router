@@ -17,6 +17,10 @@ is retired; every build in this directory means the Clang binary from
 
 ## One command per entry
 
+Set `KICAD_HOME` to the KiCad installation directory if it is outside the
+detected Windows locations. The STM32 checks and Hades refill/DRC driver
+use its `bin/kicad-cli.exe`.
+
 ```powershell
 python bench\perf_bench.py `
     --router build\openpda-route.exe `

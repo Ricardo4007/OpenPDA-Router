@@ -32,6 +32,16 @@ counters. [Delivery checks and headroom](PERF_TUNING_LOG.md#focused-cpu-default-
 | Hades signals | `1DFAB4B437DB1E140BD47C1016CC43988A9FF88D1537F9EA2C15252448808D04` |
 | Hades GND | `60C8BE644FF002A188B0578316677FE8D4DB6894AA7A20C997AF38CF17F0B7A8` |
 
+### Source build with corrected cubin selection
+
+Commit `967061b` synchronizes the embedded kernel hash with the checked-in
+CUDA source. The regenerated 23,520-byte `sm_89` image is byte-identical
+to the previous image. Two Clang builds from this source and the frozen
+default-focused profile produced `6BBE2AB3BEE34512CEFB882A20B93631420C177F0A8AE591DA170207E6447971`.
+The native source hash is `F2DA972827A4C4B87C494DEBE29FEB6129E6AC38ED44F0F5BFDE736B29B7111A`.
+The local pipeline executable listed above is still the `bc39ae4` delivery.
+[CPU, GPU and KiCad replay](PERF_TUNING_LOG.md#embedded-cubin-source-check)
+
 ## Tenfold research build
 
 The round-7 unit-price control from `ee7045c` is retained for performance comparisons.

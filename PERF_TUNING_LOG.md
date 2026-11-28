@@ -2338,3 +2338,28 @@ five router reports (signals, GND, prune and both close-round phases)
 accounted for 3.16 s. The remaining 11.02 s includes external processing,
 I/O and startup. Local data and the per-round calculations are in
 `build/focused-default-release`.
+
+### Embedded cubin source check
+
+The `bc39ae4` delivery recorded kernel hash `496F6BA6E7A7EDA9` while its
+compiled NVRTC string hashed to `7AA2AB071946922D`. On the reference
+RTX 4060 Laptop GPU the runtime therefore used NVRTC even for the blob
+preference. Recompiling the checked-in CUDA source for `sm_89` reproduced
+all 23,520 SASS bytes. Commit `967061b` records the matching hash. The
+sync checker now fails on source, hash or requested architecture drift.
+
+Both builds from the existing frozen CPU profile reproduced the same
+executable. On clean tracked sources the LTO and diagnostic GPU suites
+reported `cubin-blob/sm_89` for the blob run and compared the fields
+against the NVRTC and PTX paths. On the two pinned boards, ordinary CPU
+routing matched all four previous boards and all non-timing report fields.
+Forcing GPU eligibility with `--gpu --gpu-min-area 1` also reproduced all
+four pinned hashes, opens and routing outcomes. The GPU work counter
+depends on parallel delta-stepping order. Hades signals gave 384,543,424
+and 384,585,784 on two runs of the same old binary, and 384,577,190
+with the corrected blob selection.
+
+KiCad retained 21 / 4 / 49 / 11 unconnected items, with the same DRC
+classes and counts outside the variable inherited Hades PTH-pad shorts.
+The four N32 suites reproduced all 48 / 32 / 26 / 13 archived boards.
+Local checks are under `build/push-ready-cubin`.

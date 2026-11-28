@@ -74,7 +74,7 @@ use.
 | `--batch N` | 0 | nets per parallel field batch; 0 = `--threads`. The batch is the unit of simultaneous move and changes the schedule (historical 4-layer measurement: 31 vs 34 opens) |
 | `--cycles N` | 1 | outer passes -> prune -> passes cycles; each cycle is kept only if it strictly reduces the open count |
 | `--pair-order smallest\|nearest` | `smallest` | which cluster a net connects first; `nearest` starts with the closest pair (historical 4-layer measurement: +1 open) |
-| `--no-prune` | off | keep dangling stubs and idle vias (diagnostic; a historical 4-layer measurement put prune at ~18 s, but it has not been re-measured on the two benchmark boards, so do not quote it as a current cost) |
+| `--no-prune` | off | skip dead-copper cleanup and keep dangling stubs and idle vias |
 | `--rip-pen N` | 600 | price for entering another net's copper, in cost units |
 | `--via-cost N` | 150 | price of a layer change, in cost units |
 | `--layer-cost LAYER=N` | 1 | multiplier for straight and diagonal steps on a named copper layer, integer 1–1000. Repeat for additional layers. The CPU field supports unequal prices with `--focused-field`; a via keeps the configured via cost. |

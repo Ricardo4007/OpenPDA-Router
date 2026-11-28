@@ -24,12 +24,6 @@
 >
 > 如文末开发演进方向所写，本项目算法仍有诸多探索方向，布线效果与性能仍未到达平台期，故暂不写定论。
 >
-> **4. AI for PCB / Hardware 的一点感想**
->
-> 首先，本项目架构不是 OpenPDA 快脑的终点，鉴于 layout 优化问题的天然复杂性，训练专用布线模型仍是潜力更大的目标，也是最终的开发目标，当前的 C++ 实现只是暂时的 bootstrapper。正如当前 Transformer 不一定是最好的 LLM 实现，但遵守 Scaling Law 开发出更强的 Transformer 仍是加快推进 AI 发展的必要道路，甚至也可以说是不可或缺的 bootstrapping。
->
-> 在本人摸鱼的上个周末，Claude 证明了黎曼猜想和 NS 问题，虽与本文无关但借此感慨，近几年来我们早已生活在童年作文想象的科幻未来里。AI 对各行各业的替代冲击早已不可避免，也是历史趋势，不应逆势抗拒；故目前最好的宏观情况就是能尽快渡过发展的阵痛期并摸索出后失业时代的社会体系。如果仍执着于找个能稳定几年的工作，各位硬件同行还是抓紧转测试/销售/管理吧。
->
 > 之后的文档内容不再是本人手敲内容，但保证经过人工审阅。
 >
 > **PS**：Release 里的二进制是在开发机（14700HX & 4060 Laptop）上训练的 PGO 版本，不保证不同硬件上可以达到相同性能。
@@ -42,19 +36,19 @@
 
 `OpenPDA-Router` 是从 `OpenPDA` 独立拆出的原生 C++ 自动布线引擎。针对早期 Python 迷宫布线器在实测中暴露的核心瓶颈——**79% 的墙钟时间耗费在回滚丢弃结果后的重复搜索上，且 CPython 单 A\* 节点扩展开销高达 13–17 µs**——本引擎采用**纳米级精确连续几何守门 + 离散栅格精确代价场（Exact Cost-to-Go Field）**架构进行了彻底重写（同板同输入下较早期 Python 流程提速约 **200–290×**），直接读写 KiCad 原生 `.kicad_pcb`，并将整个布线过程暴露为可由高层 Agent 细粒度编排的确定性算子：
 
-- **面向 Agent 渐进式布线的细粒度控制**：打破“全板一键到底”的黑盒模式，支持按指定网络子集与顺序（`--nets` / `--net-order`）、分块几何限布区（`--region` / `--net-region`）、逐层/逐网 45° 走线方向（`--direction`）、可用铜层限制（`--net-layers`）、差异化间距/线宽（`--net-clearance` / `--width-schedule`）、细间距焊盘近端缩颈（`--neckdown`）以及保护既有走线不拆（`--no-rip`）进行分步受控布线，支撑“先布局 → 分区试布验证布局 → 分模块局部 tradeoff → 慢脑收尾特殊走线”的闭环。
+- **面向 Agent 渐进式布线的细粒度控制**：打破“全板一键到底”的黑盒模式，支持按指定网络子集与顺序（`--nets` / `--net-order`）、分块几何限布区（`--region` / `--net-region`）、逐层/逐网 45° 走线方向（`--direction`）、可用铜层限制（`--net-layers`）、差异化间距/线宽（`--net-clearance` / `--width-schedule`）、细间距焊盘近端缩颈（`--neckdown`）以及阻止为当前连接拆除异网铜皮（`--no-rip`）进行分步受控布线，支撑“先布局 → 分区试布验证布局 → 分模块局部 tradeoff → 慢脑收尾特殊走线”的闭环。
 - **分级窗口精确代价场与三态完备判定**：以分级搜索窗口（局部包络 → 扩展窗口 → 全板）的精确代价场替代单连接 A\* 启发式盲搜，显式区分 `found`（找到合法路径）、`exhausted`（当前占据态下不可达的形式化证明，本轮不再重试）与 `capped`（达到搜索上限），并支持基于密封窗口证书（Sealed-Window Certificate）的精确提前终止。
 - **无递归、防乒乓的协商拥塞拆线重布（Pass-based Rip-up & Reroute）**：借鉴 FreeRouting 2.x 的非递归轮次调度与防乒乓关系 [17] 以及 PathFinder 协商拥塞框架 [5]，废除递归 `connect()`，被拆网络统一移交下一轮 Pass；仅在阻塞前沿单调累加历史拥塞代价 $h(n)$，配合防乒乓拆线记忆（`RipupMemory`：A 拆 B 两次后禁止 B 反拆 A）与带评分的全局最优版图快照（Scored Incumbent Snapshot），从结构上保证迭代收敛且最优解单调不退化。
-- **原生 KiCad 手术式读写与确定性 CPU / GPU 加速**：直接解析 KiCad 5–10 `.kicad_pcb` 并对变更走线/过孔做字节级手术式增删（未触动元素零破坏）；主循环遵循批处理确定性并行范式 [14] 多线程预计算代价场、串行确定性提交，可选 `--gpu` 模式通过 CUDA $\Delta$-Stepping [13] 扩展代价场，并与 CPU 逐 cell 严格一致。
+- **原生 KiCad 手术式读写与确定性 CPU / GPU 加速**：直接解析 KiCad 5–10 `.kicad_pcb` 并对变更走线/过孔做字节级手术式增删（未触动元素零破坏）；主循环遵循批处理确定性并行范式 [14] 多线程预计算代价场、串行确定性提交，CPU 默认使用经过代价下界验证的聚焦窗口。可选 `--gpu` 在满足约束的窗口内使用 CUDA $\Delta$-Stepping [13]，其完整数值场通过独立 CPU Dijkstra 逐格核验。
 
 ---
 
 ## 核心设计原则
 
-1. **可分步编排的细粒度控制，而非全板黑盒**：每次调用只对输入的 `.kicad_pcb` 执行一次受控变换。上层 Agent 可以先划定区域（`--region`）、指定网络子集（`--nets`）快速试布以检验布局；确认合理后，再针对模拟/数字、高压/低压、电源/信号分别下发不同的层约束、线宽、间距与缩颈策略，并随时用 `--no-rip` 冻结已满意的走线。
-2. **栅格只管找路，精确几何负责守门**：内部坐标全用 `int64_t` 整数纳米。0.05 mm 栅格只做保守的快速寻路过滤；每一根走线和过孔在落板前都必须通过连续空间的精确几何距离核验（线间距、板边距、同网与异网孔距）。终检一旦发现新生成的铜皮存在任何几何违规，直接以退出码 `3` 拒绝写板并输出 JSON 报告，绝不往工程里写脏数据。
+1. **可分步编排的细粒度控制，而非全板黑盒**：每次调用只对输入的 `.kicad_pcb` 执行一次受控变换。上层 Agent 可以先划定区域（`--region`）、指定网络子集（`--nets`）快速试布以检验布局；确认合理后，再针对模拟/数字、高压/低压、电源/信号分别下发不同的层约束、线宽、间距与缩颈策略，并用 KiCad 锁定或 `--protect-copper` 保护已确认的走线。
+2. **栅格只管找路，精确几何负责守门**：内部坐标全用 `int64_t` 整数纳米。0.05 mm 栅格只做保守的快速寻路过滤；每一根走线和过孔在落板前都必须通过连续空间的精确几何距离核验（线间距、板边距、同网与异网孔距）。终检一旦发现新生成的铜皮存在任何几何违规，以退出码 `3` 拒绝写板，指定 `--report` 时还会写出违规报告。
 3. **原生 `.kicad_pcb` 手术式读写**：不走 Specctra DSN / SES 导出导回的折腾链路，避免圆弧板框、铺铜岛与自定义焊盘在格式转换中失真。写出器采用字节级手术式修改——只增删本次实际变动的那几根走线和过孔，原板其余封装、慢脑手画的特殊走线以及原始文件排版一字不动。
-4. **极致吞吐、结果确定、零依赖 GPU 加速**：同输入与同线程数下输出字节级可复现（链接启用 `/Brepro`）。编译无需安装 CUDA Toolkit；运行时通过驱动 API 动态加载内嵌的离线预编译 `cubin`（0.06 ms 即时启动），遇到不同架构显卡自动切 NVRTC 在线编译，无 NVIDIA 显卡则无缝回退 CPU，且 GPU 与 CPU 算出的代价场逐格完全一致。
+4. **确定性与可选 GPU 后端**：在相同输入、配置和充足时间预算下，基准板的布线输出可按 SHA-256 复核。链接器 `/Brepro` 配合冻结的 PGO profile 用于复现可执行文件。普通 C++ 构建直接使用仓库内嵌的 `sm_89` cubin。
 
 ---
 
@@ -71,16 +65,16 @@
          │             └─ 构建保守占据栅格平面 (occ / fixed / via_ok / pad_near)
          │                         │
          │                         ▼
-         │           [2. 预布线逃逸扇出与粗栅格走廊规划（可选）]
-         │             ├─ --fanout [--fanout-via]：评估 SMD 焊盘四向间距余量，生成逃逸短线与扇出过孔
-         │             └─ --plan：粗栅格容量规划，为各连接生成限制搜索空间的走廊掩码
+         │           [2. 预布线逃逸扇出（可选）]
+         │             └─ --fanout [--fanout-via]：评估 SMD 焊盘四向间距余量，生成逃逸短线与扇出过孔
          │                         │
          │                         ▼
          │     ┌───► [3. 多轮协商拥塞主循环 (Pass-based Field Search & Rip-up)]
          │     │       ├─ 按网批多线程并行预计算精确代价场 (CPU Radix Heap / GPU Delta-Stepping)
-         │     │       ├─ 三级窗口升级 (局部包络 → 扩展窗口 → 全板) + 密封窗口证书提前终止
+         │     │       ├─ CPU 聚焦窗口与密封证书，必要时升级至原搜索窗口或全板
          │     │       ├─ 回溯提取候选路径 (Traceback) + 近焊盘缩颈分段切分 (--neckdown)
          │     │       ├─ 连续空间精确几何校验 (geom::clearance / holes_clear / inside_outline)
+         │     │       ├─ 受阻时尝试将阻挡走线换层（relayer）
          │     │       ├─ 冲突消解：若直连受阻，在允许拆线且未触发 RipupMemory 时拆除非固定阻塞铜皮，
          │     │       │            仅在阻塞前沿累加单调历史代价 h(n)，被拆网络移交下一轮 Pass
          │     │       └─ 更新全局最优版图快照 (Scored Incumbent Snapshot)，无进展达 --stagnant 轮则停止
@@ -88,17 +82,17 @@
          │                         │
          │                         ▼
          │           [4. 后处理与局部精化阶段]
-         │             ├─ relayer：将可单层走通的跨层线段迁移至同层，消减冗余过孔
+         │             ├─ stitch：对所选网络的残余断线尝试免拆线修复
+         │             ├─ --plan / --plan-topology：为残余连接生成并验证走廊和布线候选
          │             ├─ --pack：枚举候选路径并通过冲突图精确选择器 (select) 原子提交最大兼容子集
          │             ├─ --window-repair / --lns：围绕残余未连接簇执行局部窗口拆线重排或大邻域搜索
-         │             ├─ prune：铺铜岛连通性感知的悬空走线与冗余尾线裁剪（带连通性不退化保护）
-         │             └─ stitch（GND 相默认开启）：自动放置地网络缝合过孔
+         │             └─ prune：按焊盘与铺铜岛连通性修剪悬空铜皮
          │                         │
          │                         ▼
          │           [5. 终局精确几何守门与手术式写出]
          │             ├─ 全板新生成铜皮精确线间距、板边距离与孔距核验
-         │             ├─ PASS (Exit 0)：平移回原板坐标原点，手术式写出 OUT.kicad_pcb + JSON 报告
-         └─────────────┴─ FAIL (Exit 3)：拒绝写出问题板，仅输出含违规明细的 JSON 诊断报告
+         │             ├─ PASS (Exit 0)：平移回原板坐标原点，手术式写出 OUT.kicad_pcb，按 --report 写出 JSON
+         └─────────────┴─ FAIL (Exit 3)：拒绝写板，按 --report 输出违规明细
 ```
 
 ### 面向 Agent 与渐进式 Layout 的细粒度控制体系
@@ -106,7 +100,7 @@
 传统自动布线器之所以难以融入人类工程师或 Agent 的真实设计流，是因为它们默认以“整板一锅炖”的方式运行——一旦局部通道拥塞或模拟/数字互相串扰，只能推倒重来。`OpenPDA-Router` 的核心设计理念是**把自动布线拆解为可带约束、可分步叠加、可随时观察反馈的细粒度原子操作**：
 
 1. **按网络子集与优先级分块试布（布局合理性快速探针）**
-   - 通过 `--nets "NET1,NET2,..."` 与 `--net-order "NET1,NET2,..."`，Agent 在摆完某个功能模块（如模拟采样前端或 MCU 核心）后，可以只针对该模块的几十根关键网络发起一次亚秒级试布；甚至可以用 `--plan-probe` 在完全不改板（只读）的前提下拿到未连接网络的受阻原因分类（`legal` / `ripped` / `blocked`），在秒级闭环内判断“当前器件摆放是否留够了出线通道”。
+   - 布局后可用 `--nets "NET1,NET2,..."` 与 `--net-order` 先试布关键网络。要在改板前区分铜皮拥塞与固定障碍，可用 `--topology-probe residual.json` 单独输出残余连接诊断。[拓扑探查](CLI.md#read-only-residual-topology-diagnosis)
 2. **分区域、分信号域的物理空间与方向隔离**
    - **空间限布区（`--region` / `--net-region`）**：支持矩形 `RECT`、多边形 `POLY`、圆形 `CIRCLE` 乃至 `x`/`y` 代数不等式 `EXPR`（如 `--net-region "ADC_IN1=RECT:0,0,25,45"`），将模拟前端、数字高速区或接口保护区的走线严格关在各自的物理包络内，杜绝数字线横穿敏感模拟区。
    - **层分配与 45° 方向纪律（`--net-layers` / `--direction` / `--net-direction`）**：可强制特定电源或敏感网只走指定内层/底层（如 `--net-layers "GND=In1.Cu;+5V=B.Cu"`），或规定正面走水平、背面走垂直（`--direction "F.Cu:0,180;B.Cu:90,270"`），为多层板维持清晰的正交走线秩序。
@@ -114,7 +108,7 @@
    - **逐网间距与按轮线宽（`--net-clearance` / `--width-schedule pass`）**：支持在同一块板上为高压/强电网络设定大安全间距（成对检查自动取双方较大值），按轮次先布粗电源线再布细信号线。
    - **近焊盘受控缩颈（`--neckdown "NET=W/C/LEN"` + `--dru-out`）**：主干通道维持常规宽线宽与大间距，仅在进入细间距 QFP / SOP 焊盘 `LEN` mm 范围内自动缩减为窄线宽 `W` 与小间距 `C`，并自动导出配套的 KiCad `.kicad_dru` 规则文件——让 Agent 能在局部引脚瓶颈处做出可控的工艺妥协，而不必全板降级设计规则。
 4. **增量锁定与慢脑/人工无缝接力**
-   - 借助 `--no-rip`（禁止拆动既有铜皮）与**字节级手术式 `.kicad_pcb` 重写**，上一阶段已布好并确认满意的模块走线、或者由慢脑（LLM / 人类工程师）直接操控 KiCad 预先画好的差分对/射频关键走线会被视为不可侵犯的固定障碍，快脑只在剩余自由空间中补齐其余常规走线。
+   - `--no-rip` 禁止为当前连接拆除其他网络的铜皮。需要保留特定走线和过孔时，可在 KiCad 中锁定对象，或用 `--protect-copper UUID,UUID` 明确指定。
 
 ---
 
@@ -122,38 +116,37 @@
 
 `OpenPDA-Router` 在不同层数与密度的真实 KiCad 板卡上进行了系统验证（遵循“信号相 `--phase signals` → 地网相 `--phase gnd`”标准分相流程，所有新生成铜皮均通过精确几何终检与 `kicad-cli pcb drc` 核验）。
 
-在性能优化阶段，项目实行严格的 **Exact 字节级守门机制**：任何底层算法或数据结构加速（如 32 位紧凑栅格单元、密封窗口证书提前终止、源点位图、废弃预计算场跳过、单次距离平面填充、基数堆池化、空间簇索引与 Clang LTO+PGO 重训等共 19 项落地优化，详见 [`PERF_TUNING_LOG.md`](PERF_TUNING_LOG.md)）必须保证**产出的 `.kicad_pcb` 文件 SHA-256、未连接数与 DRC 计数与优化前基线（P0）逐字节完全一致**，绝不允许以牺牲布线质量换取速度：
+当前交付默认启用聚焦 CPU 代价场。下表来自同一台开发机上四轮交错运行的中位数。两版使用相同输入和线宽、间距、层代价配置，每块板的地网相都读取同一份信号相输出。时间只计路由器，铺铜重填和 KiCad DRC 另计。
 
-| 验证板卡与阶段 | 板卡规格与复杂度 | 待布连接数 | 未连接收敛 (Opens) | 路由器新增 DRC 错误 | 墙钟耗时 (Exact 优化前 P0 → 当前) | 峰值内存 (Peak RSS) |
-| --- | --- | --- | --- | --- | --- | --- |
-| **STM32F103C8T6 · Signals** (`cmiv-stm32f103c8`) | 49.05 × 34.05 mm · 两层板 | 48 | 48 → **0** | **0** | 0.55 s → **0.45 s** (**−18%**，输出 SHA-256 不变) | 123.7 MB |
-| **STM32F103C8T6 · GND** (`cmiv-stm32f103c8`) | 同上（承接 Signals 输出） | 26 | 26 → **1** | **0** | 1.04 s → **0.64 s** (**−38%**，输出 SHA-256 不变) | 28.5 MB |
-| **HadesMicro · Signals** (`HadesMicro`) | 四层高密度板（含内电层与铺铜） | 160 | 160 → **6** | **0** | 8.90 s → **5.13 s** (**−42%**，输出 SHA-256 不变) | 164.6 MB |
-| **HadesMicro · GND** (`HadesMicro`) | 同上（承接 Signals 输出） | 98 | 98 → **4** | **0** | 6.40 s → **5.00 s** (**−22%**，输出 SHA-256 不变) | 106.0 MB |
-| **OLIMEX ESP32-PoE**（对比 FreeRouting） | 四层板（带铺铜 / 去铺铜评估） | 265 | 带铺铜：**38**（FR 164）；去铺铜：**29**（FR 3） | 去铺铜仅 **9** 条 Error（FR 产生 **426** 项违规） | 多核批处理并行约 **2.8×** 加速 | < 200 MB |
+| 基准板与阶段 | 路由器未连接数（前 → 后） | 路由器新增几何违规 | KiCad 未连接项 | 原正式版 `cd95218` | 默认聚焦版 `bc39ae4` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| STM32F103C8T6（两层）· Signals | 48 → 0 | 0 | 21 | 0.423 s | 0.087 s |
+| STM32F103C8T6 · GND | 26 → 1 | 0 | 4 | 0.634 s | 0.168 s |
+| HadesMicro（四层）· Signals | 160 → 6 | 0 | 49 | 5.599 s | 1.088 s |
+| HadesMicro · GND | 98 → 4 | 0 | 11 | 5.104 s | 0.986 s |
 
-> **关键工程验证**：
->
-> - **CPU 与 GPU 代价场逐格零误差（E0 Parity）**：修复 GPU 显存上传缓存的栈地址复用代数碰撞后，`test_field_gpu` 在 LTO 与 `-SkipLto` 诊断档下 306 组测试矩阵（涵盖不同步长、窗口边界、层间过孔与障碍分布）与独立 CPU Dijkstra 参考实现逐 cell 完全一致；在 STM32（97 个 GPU 场）与 HadesMicro 全板开启 `--gpu` 时，产出的 `.kicad_pcb` 文件与纯 CPU 模式**字节级（SHA-256）完全一致**，健全性自检拒绝次数为 0。
-> - **与 FreeRouting 的同板行为对照**：在带内电层铺铜的四层板上，FreeRouting 无法直接利用铺铜岛连通性完成跨层就近入地（遗留 164 处未连接）；在去铺铜场景下，FreeRouting 虽强行连通至 3 处未连接，但留下了 199 处线宽违规与 45 处孔距违规（共 426 项 DRC 违规），而 `OpenPDA-Router` 由精确几何守门拦截非法提交，将 DRC Error 控制在 9 条。
+四相位合计中位数为 **11.731 s → 2.330 s**，逐轮配对加速 **5.005×**。四份板文件的 SHA-256 均与基准一致。路由器的未连接数按本相位所选网络统计，KiCad 的未连接项按整板 DRC 统计。Hades 在独立重铺铜时，同一份板上的既有 PTH 焊盘短接报告数也会波动。该组数据对应开发机与上述两块板。[计时、工作计数与 DRC](PERF_TUNING_LOG.md#focused-cpu-default-and-remaining-headroom) · [基准哈希与构建配置](ARTIFACTS.md#current-delivery)
+
+另有一组历史 OLIMEX ESP32-PoE 对照。保留铺铜时，OpenPDA-Router 与 FreeRouting 2.5.0 的 KiCad 未连接项分别为 38 和 164。去除铺铜时分别为 29 和 3，对应的 DRC 错误数为 9 和 265。[原始实验条件与完整 DRC 表](RESULTS_SESSION.md#freerouting-comparison-on-the-four-layer-board-2026-11-18-round-3)
 
 ---
 
 ## 测试与质量验证体系
 
-仓库内置 8 个零外部框架依赖的原生 C++ 测试套件（`tests/test_*.cpp`）以及 CLI 文档契约检查器。**全新克隆仓库无需准备任何外部 `.kicad_pcb` 板卡文件即可直接编译并跑通全部单元测试**（测试程序在内存中动态构造测试板与栅格；若本机无 NVIDIA GPU，`test_field_gpu` 会以退出码 `2` 自动标记为 `skip`）：
+仓库内置 9 个原生 C++ 测试套件和 CLI 文档契约检查器。全新克隆可以直接运行合成用例。`test_kicad` 在找到本地板文件时额外检查真实板，GPU 后端不可用时测试运行器把 `test_field_gpu` 的退出码 2 记为跳过。
 
 | 测试套件 / 工具                 | 核验内容与职责                                                                                                         | 状态                                  |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| **`test_geom`**         | 线段、圆弧、圆角矩形、旋转焊盘的精确纳米距离计算、锚点求解与间距/板边违规判定（81 项断言）                             | 已实现 (`tests/test_geom.cpp`)      |
-| **`test_kicad`**        | KiCad 5–10 S-expression 解析、复杂圆弧板框闭合、背面镜像封装、铺铜岛识别与未改动元素字节级无损重写（97 项断言）       | 已实现 (`tests/test_kicad.cpp`)     |
-| **`test_raster`**       | 保守占据栅格膨胀、自身焊盘过孔保护环、过孔可行域与独立连续几何距离 Oracle 对照（186 项断言）                           | 已实现 (`tests/test_raster.cpp`)    |
+| **`test_geom`**         | 线段、圆弧、圆角矩形、旋转焊盘的精确纳米距离计算、锚点求解与间距/板边违规判定                             | 已实现 (`tests/test_geom.cpp`)      |
+| **`test_kicad`**        | KiCad 5–10 S-expression 解析、复杂圆弧板框闭合、背面镜像封装、铺铜岛识别与未改动元素字节级无损重写       | 已实现 (`tests/test_kicad.cpp`)     |
+| **`test_raster`**       | 保守占据栅格膨胀、自身焊盘过孔保护环、过孔可行域与独立连续几何距离 Oracle 对照                           | 已实现 (`tests/test_raster.cpp`)    |
 | **`test_field_gpu`**    | CUDA Delta-Stepping 内核（离线 `cubin` 与在线 NVRTC 双路径）与独立 CPU `std::priority_queue` Dijkstra 逐 cell 比对 | 已实现 (`tests/test_field_gpu.cpp`) |
-| **`test_select`**       | 候选路径冲突图精确最大权重独立集选择器与暴力枚举 Oracle 对照（17 项断言）                                              | 已实现 (`tests/test_select.cpp`)    |
-| **`test_planner`**      | 粗栅格走廊容量规划、起终点焊盘覆盖性与走廊连通性校验（21 项断言）                                                      | 已实现 (`tests/test_planner.cpp`)   |
+| **`test_select`**       | 候选路径冲突图精确最大权重独立集选择器与暴力枚举 Oracle 对照                                              | 已实现 (`tests/test_select.cpp`)    |
+| **`test_planner`**      | 粗栅格走廊容量规划、起终点焊盘覆盖性与走廊连通性校验                                                      | 已实现 (`tests/test_planner.cpp`)   |
 | **`test_router`**       | 内存合成板上的端到端布线、拆线重布、防乒乓收敛、铺铜岛裁剪保护与密封窗口提前终止回归测试                               | 已实现 (`tests/test_router.cpp`)    |
-| **`test_region`**       | `RECT` / `POLY` / `CIRCLE` / `EXPR` 几何限布区语法解析与 8 向 45° 走线方向位掩码校验（23 项断言）             | 已实现 (`tests/test_region.cpp`)    |
-| **`check_cli_docs.py`** | 静态扫描 `src/main.cpp` 中全部 77 个命令行选项并与 `CLI.md` 双向对齐校验                                           | 已实现 (`bench/check_cli_docs.py`)  |
+| **`test_region`**       | `RECT` / `POLY` / `CIRCLE` / `EXPR` 几何限布区语法解析与 8 向 45° 走线方向位掩码校验             | 已实现 (`tests/test_region.cpp`)    |
+| **`test_quality`** | 粗细网格接缝、等代价回溯、回流走廊和相邻焊盘最后出口保护 | 已实现 (`tests/test_quality.cpp`) |
+| **`check_cli_docs.py`** | 对照 `src/main.cpp` 中的解析分支与 `CLI.md`，检查缺失或过期的选项                                           | 已实现 (`bench/check_cli_docs.py`)  |
 
 ---
 
@@ -168,7 +161,7 @@
 - **Visual Studio BuildTools & Windows SDK**：安装 C++ 桌面开发工作负载（提供标准库头文件与导入库）
 - **Python 3**：用于运行 `bench/` 辅助脚本与 `build/sync_cubin.py`
 - **可选组件**：
-  - **NVIDIA GPU + 显卡驱动**：用于运行时开启 `--gpu` 加速（编译 C++ 源码无需安装 CUDA Toolkit）；
+  - **CUDA 运行环境**：`--gpu` 使用 NVIDIA 显卡、驱动和可加载的 NVRTC DLL。与内嵌架构匹配时直接加载 cubin，其他支持的架构由 NVRTC 编译。CPU 构建和运行均可独立进行。
   - **CUDA Toolkit (`nvcc`)**：仅在需要为特定显卡架构重新编译内嵌离线 `cubin` 时使用；
   - **KiCad 10.x (`kicad-cli`)**：用于运行外部 DRC 评估与铺铜重填脚本。
 
@@ -185,14 +178,15 @@ pwsh -File build/build_llvm.ps1 -SkipPgo -Out build/openpda-route.exe
 pwsh -File build/build_tests_llvm.ps1
 pwsh -File build/build_tests_llvm.ps1 -SkipLto
 
-# 3. 校验 CLI 实现与 CLI.md 文档一致性
+# 3. 校验 CLI 文档和内嵌 GPU 内核元数据
 python bench/check_cli_docs.py
+python build/sync_cubin.py --check
 ```
 
 > **可选：PGO（Profile-Guided Optimization）反馈优化构建**
-> 若需压榨极致性能（实测在 LTO 基础上可再缩短约 7%–10% 布线耗时），可按 [`tests/stm32/README.md`](tests/stm32/README.md) 与 [`bench/README.md`](bench/README.md) 放置本地基准板后运行不带 `-SkipPgo` 的 `build_llvm.ps1` 自动完成插桩训练与编译，或通过 `-Profile <path>.profdata` 指定已冻结的 Profile 文件。
+> 若需压榨极致性能，可按 [`tests/stm32/README.md`](tests/stm32/README.md) 与 [`bench/README.md`](bench/README.md) 放置本地基准板后运行不带 `-SkipPgo` 的 `build_llvm.ps1` 自动完成插桩训练与编译，或通过 `-Profile <path>.profdata` 指定已冻结的 Profile 文件。
 
-> `-TrainMixed` 将 N32 功能工作负载和 STM32/Hades 双板训练合并到同一个 PGO profile，另需本地 N32 Rev F 工程。交付版对应的冻结 profile、哈希和复现命令见 [ARTIFACTS.md](ARTIFACTS.md)。
+> 参考交付使用 `-TrainMixed -TrainFocused`，合并 N32、STM32 和 Hades 工作负载，覆盖聚焦、普通和逐层加权搜索。基准板、N32 Rev F 工程、冻结 profile 及本地交付程序由开发者另行保存。具备这些输入时可按 [ARTIFACTS.md](ARTIFACTS.md#rebuild-and-check) 复现。
 
 ### 3. 对 KiCad PCB 执行自动布线
 
@@ -231,7 +225,7 @@ build\openpda-route.exe `
     --net-clearance "VREF_3V3=0.30" `
     --report step1_analog.json
 
-# Step B：冻结已布好的模拟区走线 (--no-rip)，对 MCU 数字区开启逃逸扇出与焊盘近端缩颈
+# Step B：禁止为当前连接拆除异网铜皮，开启逃逸扇出与焊盘近端缩颈
 build\openpda-route.exe `
     --board step1_analog.kicad_pcb `
     --output step2_digital.kicad_pcb `
@@ -255,10 +249,10 @@ build\openpda-route.exe `
 
 | 退出码 | 含义                       | 说明                                                                                                                           |
 | ------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `0`  | **成功写出**         | 布线完成且所有新生成铜皮均通过终局精确几何校验，`--output` 板文件与 `--report` 报告均已写出                                |
-| `1`  | **运行期致命错误**   | 输入文件无法读取、`.kicad_pcb` 语法损坏或内部错误                                                                            |
-| `2`  | **命令行参数错误**   | 未知选项、缺少必选的 `--board` / `--output` 或数值参数超出合法范围                                                         |
-| `3`  | **几何守门拒绝写出** | 终局精确几何核验发现新生成的铜皮存在间距、板边或孔距违规；**目标板文件不会被写出**，但 JSON 报告仍会写出以供定位违规位置 |
+| `0` | 成功 | 布线模式写出板文件，诊断模式写出所请求的结果。指定 `--report` 时写出 JSON 报告。仍有未连接项时也可能成功退出。 |
+| `1` | 运行错误 | 文件读取、解析或执行失败。 |
+| `2` | 参数错误 | 未知选项、缺少模式所需参数或互斥参数组合。 |
+| `3` | 拒绝写板 | 几何、连通性或成组修复约束未通过。可从请求的报告中查看原因。 |
 
 ### 4. 工具链路径、CPU 指令集与 GPU 架构适配
 
@@ -290,8 +284,8 @@ build\openpda-route.exe `
 仓库内嵌的 `src/field_cubin.inc` 默认针对 `sm_89`（Ada Lovelace，计算能力 8.9）预编译。其他架构的 NVIDIA 显卡在运行时会自动调用 NVRTC 在线编译同一份 CUDA 内核（仅首次调用有 10–90 ms 编译开销）；若希望为本机 GPU 架构生成零启动开销的内嵌离线 `cubin`，可在装有 CUDA Toolkit 的环境下执行：
 
 ```powershell
-pwsh -File build/build_cubin.ps1 -CudaArch sm_86
 python build/sync_cubin.py --arch sm_86
+python build/sync_cubin.py --check --arch sm_86
 pwsh -File build/build_llvm.ps1 -SkipPgo -Out build/openpda-route.exe
 ```
 
@@ -309,25 +303,27 @@ pwsh -File build/build_llvm.ps1 -SkipPgo -Out build/openpda-route.exe
 在 OpenCode / Claude Code 等支持 `SKILL.md` 的 Agent 环境中，可将其直接复制到全局或项目级 Skill 目录供“慢脑”在生成原理图、规划布局及下发细粒度布线指令时调用：
 
 ```powershell
-Copy-Item -Recurse skills\kicad-sch, skills\kicad-pcb "$HOME\.config\opencode\skills\" -Force
+$skillDir = Join-Path $HOME ".config/opencode/skills"
+New-Item -ItemType Directory -Path $skillDir -Force | Out-Null
+Copy-Item -Recurse -Path skills/kicad-sch, skills/kicad-pcb -Destination $skillDir -Force
 ```
 
 ---
 
 ## CLI 常用命令选项一览
 
-`openpda-route.exe` 共提供 77 个命令行选项，下表列出最常用的核心参数。完整参数参考、默认值与输出 JSON 报告字段定义请查阅 [`CLI.md`](CLI.md)：
+下表列出常用参数。完整选项、默认值和 JSON 报告字段见 [CLI.md](CLI.md)。
 
-| 功能分类 | 命令行选项 | 说明 |
-| --- | --- | --- |
-| **输入输出与阶段** | `--board <IN.kicad_pcb>` · `--output <OUT.kicad_pcb>` · `--phase signals\|gnd` · `--report <FILE.json>` | 输入与输出 KiCad PCB 文件路径、布线阶段（常规信号或地网连接/缝合）以及结构化 JSON 评估报告路径 |
-| **子集选择与增量锁定** | `--nets "N1,N2,..."` · `--net-order "N1,N2,..."` · `--no-rip` · `--gnd-no-rip` · `--plan-probe <FILE.json>` | 仅布设指定网络子集、指定先后布线顺序、禁止拆动既有铜皮（增量冻结已确认走线）以及只读探测未连接受阻原因 |
-| **空间区域与方向约束** | `--region <SPEC>` · `--net-region "NET=SPEC"` · `--direction <SPEC>` · `--net-direction "NET=SPEC"` · `--net-layers "NET=L1,L2;..."` | 定义全局或逐网的几何限布区（`RECT` / `POLY` / `CIRCLE` / `EXPR` 表达式）、逐层/逐网 8 向 45° 走线方向掩码及可用铜层限制 |
-| **逐网精细约束与缩颈** | `--net-clearance "NET=MM;..."` · `--neckdown "NET=W/C/LEN"` · `--dru-out <FILE.kicad_dru>` · `--width-schedule pass` · `--width-power <MM>` · `--width-signal <MM>` | 为特定网络（或 `*` 全部网络）指定独立间距、在距焊盘 `LEN` mm 内启用缩窄线宽 `W`/间距 `C` 并生成配套 `.kicad_dru`、按轮次区分电源与信号线宽 |
-| **基础几何与工艺规则** | `--grid <MM>`（默认 `0.05`） · `--clearance <MM>` · `--track-width <MM>` · `--via-diameter <MM>` · `--via-drill <MM>` · `--hole-to-hole <MM>` · `--edge-clearance <MM>` | 设定搜索栅格步长、默认线间距、走线线宽、过孔外径与钻孔直径、孔到孔最小间距及板框安全边距 |
-| **搜索预算与并行控制** | `--passes <N>` · `--stagnant <N>` · `--time-budget <SEC>` · `--threads <N>` · `--rip-pen <COST>` · `--repair-depth <N>` · `--hist-decay <NUM>` | 控制最大迭代轮数、无进展提前停止轮数、总墙钟时间预算、并行工作线程数（默认全核）、拆线代价惩罚与冲突修复深度 |
-| **扇出、规划与后处理** | `--fanout` · `--fanout-via` · `--plan` · `--pack` · `--window-repair` · `--lns <N>` · `--best-of <2..8>` · `--no-stitch` | 启用 SMD 焊盘逃逸扇出、粗栅格容量走廊规划、候选路径冲突图精确打包、局部窗口拆线修复、网级大邻域搜索与多参数变体择优 |
-| **GPU 加速与诊断** | `--gpu` · `--no-gpu` · `--gpu-min-area <CELLS>` · `--self-check` · `--quiet` · `--verbose` | 开启 CUDA Delta-Stepping 代价场加速、设置启用 GPU 的最小窗口面积门限（默认 `5000000` cells）及开启运行期健全性自检 |
+| 功能分类                     | 命令行选项                                                                                                                                                                                    | 说明                                                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **输入输出与阶段**     | `--board <IN.kicad_pcb>` · `--output <OUT.kicad_pcb>` · `--phase signals\|gnd` · `--report <FILE.json>`                                                                             | 输入与输出 KiCad PCB 文件路径、布线阶段（常规信号或地网连接/缝合）以及结构化 JSON 评估报告路径                                                       |
+| **子集选择与增量锁定** | `--nets "N1,N2,..."` · `--net-order "N1,N2,..."` · `--no-rip` · `--gnd-no-rip` · `--plan-probe <FILE.json>`                                                                     | 仅布设指定网络子集、指定先后布线顺序、禁止为当前连接拆动异网铜皮，以及探测未连接受阻原因                                               |
+| **空间区域与方向约束** | `--region <SPEC>` · `--net-region "NET=SPEC"` · `--direction <SPEC>` · `--net-direction "NET=SPEC"` · `--net-layers "NET=L1,L2;..."`                                            | 定义全局或逐网的几何限布区（`RECT` / `POLY` / `CIRCLE` / `EXPR` 表达式）、逐层/逐网 8 向 45° 走线方向掩码及可用铜层限制                     |
+| **逐网精细约束与缩颈** | `--net-clearance "NET=MM;..."` · `--neckdown "NET=W/C/LEN"` · `--dru-out <FILE.kicad_dru>` · `--width-schedule pass` · `--width-power <MM>` · `--width-signal <MM>`          | 为特定网络（或 `*` 全部网络）指定独立间距、在距焊盘 `LEN` mm 内启用缩窄线宽 `W`/间距 `C` 并生成配套 `.kicad_dru`、按轮次区分电源与信号线宽 |
+| **基础几何与工艺规则** | `--grid <MM>`（默认 `0.05`） · `--clearance <MM>` · `--track-width <MM>` · `--via-diameter <MM>` · `--via-drill <MM>` · `--hole-to-hole <MM>` · `--edge-clearance <MM>` | 设定搜索栅格步长、默认线间距、走线线宽、过孔外径与钻孔直径、孔到孔最小间距及板框安全边距                                                             |
+| **搜索预算与并行控制** | `--passes <N>` · `--stagnant <N>` · `--time-budget <SEC>` · `--threads <N>` · `--rip-pen <COST>` · `--repair-depth <N>` · `--hist-decay <NUM>`                            | 控制最大迭代轮数、无进展提前停止轮数、总墙钟时间预算、并行工作线程数（默认全核）、拆线代价惩罚与冲突修复深度                                         |
+| **扇出、规划与后处理** | `--fanout` · `--fanout-via` · `--plan` · `--pack` · `--window-repair` · `--lns <N>` · `--best-of <2..8>` · `--no-stitch`                                               | 启用 SMD 焊盘逃逸扇出、粗栅格容量走廊规划、候选路径冲突图精确打包、局部窗口拆线修复、网级大邻域搜索与多参数变体择优                                  |
+| **GPU 加速与诊断**     | `--gpu` · `--no-gpu` · `--gpu-min-area <CELLS>` · `--self-check` · `--quiet` · `--verbose`                                                                                   | 开启 CUDA Delta-Stepping 代价场加速、设置启用 GPU 的最小窗口面积门限（默认 `5000000` cells）及开启运行期健全性自检                                 |
 
 ---
 
@@ -344,25 +340,27 @@ OpenPDA-Router/
 │   ├── planner.hpp                  #   粗栅格容量走廊规划器
 │   ├── select.hpp                   #   候选路径冲突图精确最大权重独立集选择器
 │   ├── region.hpp                   #   几何限布区（RECT/POLY/CIRCLE/EXPR）与 45° 方向掩码解析
+│   ├── stage5.hpp                   #   局部修复与走线质量评估接口
 │   └── router.hpp                   #   协商拥塞主循环、逃逸扇出、拆线重布与后处理管线
 ├── src/                             # 核心 C++ 实现源码
 │   ├── main.cpp                     #   CLI 参数解析、多变体调度 (--best-of)、DRU 导出与 JSON 报告输出
 │   ├── kicad.cpp / zone.cpp         #   S-expression 解析、手术式重写、铺铜岛与禁布区多边形提取
 │   ├── geom.cpp / raster.cpp        #   精确几何内核与多线程分带栅格化实现
-│   ├── field_cpu.cpp                #   CPU 精确代价场搜索、密封窗口证书判定与路径回溯
+│   ├── field_cpu.cpp                #   CPU 精确代价场搜索、聚焦窗口与密封证书判定
 │   ├── field_gpu.cpp / field_cubin.inc # NVRTC / 驱动 API 动态加载、GPU 代价场调度与内嵌离线 Cubin
 │   ├── planner.cpp / select.cpp / region.cpp # 粗规划、精确子集选择器与区域/方向约束实现
+│   ├── stage5.cpp / local.cpp / repair.cpp / quality.cpp # 局部网格细化、约束修复与质量评估
 │   └── router.cpp                   #   多轮 Pass 调度、防乒乓拆线、扇出、换层、打包、裁剪与缝合
 ├── cuda_probe/                      # 离线 CUDA 内核源码 (field_kernels.cu) 与重编说明 (README.md)
 ├── build/                           # 构建与工具链脚本
 │   ├── toolchain.ps1                #   Clang / MSVC / Windows SDK / CUDA 自动探测与参数覆盖
 │   ├── build_llvm.ps1               #   Clang LTO / PGO 主构建脚本
 │   ├── build_tests_llvm.ps1         #   原生 C++ 测试套件编译与执行脚本
-│   ├── build_cubin.ps1 / .bat       #   调用 nvcc 编译指定 sm_XX 架构的离线 cubin
+│   ├── build_cubin.ps1 / build_cubin.bat       #   调用 nvcc 编译指定 sm_XX 架构的离线 cubin
 │   └── sync_cubin.py / embed_cubin.py # 同步内核源码哈希、计算能力常量并更新 src/field_cubin.inc
 ├── bench/                           # 基准评测、板卡预处理与文档契约检查工具（详见 bench/README.md）
 ├── tests/                           # 零框架原生 C++ 测试套件（详见 tests/README.md）
-│   ├── test_*.cpp                   #   8 个模块级与端到端回归测试程序
+│   ├── test_*.cpp                   #   9 个模块级与端到端回归测试程序
 │   ├── stm32/README.md              #   STM32 参考基准板制备流程与校验哈希说明
 │   └── fixtures/README.md           #   KiCad 手术式重写测试板说明
 ├── skills/                          # 配套 Agent 慢脑绘制规范 Skill（参考开源 Skill 结合实战经验整理）
@@ -382,7 +380,7 @@ OpenPDA-Router/
 本项目完全以实测数据与成对 A/B 实验驱动演进，保留了所有关键的正向突破与经实测证伪的负向结论：
 
 - **Stage 1 — 瓶颈剖析与原生 C++23 精确代价场内核（已完成）**
-  针对早期 Python 布线器 79% 时间耗费于回滚重算与 13–17 µs/节点的解释器开销，结合 VLSI 迷宫布线与开源自动布线器架构调研 [5, 17, 18]，建立 `int64_t` 纳米级连续几何内核、手术式 `.kicad_pcb` 重写器、分级窗口精确代价场、三态搜索（`found` / `exhausted` / `capped`）、防乒乓拆线记忆（`RipupMemory` [17]）与全局最优快照回滚，在相同板卡上实现 **200–290×** 提速，并将两层 STM32F103C8T6 参考板收敛至 **0 未连接**。
+  针对早期 Python 布线器 79% 时间耗费于回滚重算与 13–17 µs/节点的解释器开销，结合 VLSI 迷宫布线与开源自动布线器架构调研 [5, 17, 18]，建立 `int64_t` 纳米级连续几何内核、手术式 `.kicad_pcb` 重写器、分级窗口精确代价场、三态搜索（`found` / `exhausted` / `capped`）、防乒乓拆线记忆（`RipupMemory` [17]）与全局最优快照回滚，在相同板卡上实现 **200–290×** 提速，并将两层 STM32F103C8T6 参考板的信号相收敛至 **0 个路由器未连接项**。
 - **Stage 2 — 任意多层（2..8 层）、铺铜岛连通性与 CPU / GPU 异构加速（已完成）**
   将引擎从固定两层推广至任意 $L$ 层（全层贯通过孔边与逐层局部间距膨胀 [3, 4]）；实现 `ZoneIsland` 奇偶扫描线铺铜多边形建模与 `--phase gnd` 就近入地/自动缝合；对照并行全局布线文献 [14]，发现单场细粒度多线程 CPU $\Delta$-Stepping 因同步开销反慢于单线程基数堆（24.1 s vs 10.6 s）后将其果断退役，改为**主循环按网批多线程并行预计算代价场 + 确定性串行提交**（实测 2.8–3.1× 提速）；同时基于 $\Delta$-Stepping 与 GPU 迷宫布线思想 [13] 落地内嵌离线 SASS `cubin`（加载仅 0.06 ms，对比 NVRTC 冷启动 11–89 ms）的 CUDA 后端。
 - **Stage 3 — 精细 PCB 工程约束与组合优化探索（已完成，含实测证伪记录）**
@@ -396,13 +394,13 @@ OpenPDA-Router/
 - **Stage 5 — 残余断线分类、割容量与全局拓扑规划**
   `--topology-probe` 对比当前与获准拆线后的固定障碍栅格，输出可达性和瓶颈割面。`--plan-topology` 从实际可用的跨格边和过孔点生成粗走廊，经细布与精确组合选择后原子提交。N32 Rev F 对照覆盖同网多簇和多网冲突，Rev D 保留了 D1 单阶段拒绝提交的对照。[接口与模型范围](CLI.md#read-only-residual-topology-diagnosis) · [N32 结果](PLAN_STAGE5.md#原路线的图论实验)
   收尾版增加物理支路联合定价与 `--plan-connected`，把格内互通区域分开建图。N32 回归覆盖自动细化、模板引出段复用、D1 两阶段修复及遗传候选搜索。[开发备忘收尾](PLAN_STAGE5.md#开发备忘收尾)
-  最新验收覆盖替代走廊定价、最后出口排序、重复阻点回传 OpenPDA、关键路径遗传门和 N32 单对象重填回流对照。[本轮收尾范围](PLAN_STAGE5.md#本轮收尾范围)
+  Stage 5 收尾验收覆盖替代走廊定价、最后出口排序、重复阻点回传 OpenPDA、关键路径遗传门和 N32 单对象重填回流对照。[本轮收尾范围](PLAN_STAGE5.md#本轮收尾范围)
 
 ### 当前已知局限（详见 [`BUG_AUDIT.md`](BUG_AUDIT.md)）
 
 - **高密度板的残余未连接**：固定焊盘、孔位和已布铜会限制可用出口。已有实验中，增加调度变体和局部拆线带来的收益有限。Stage 5 的场图会报告指定受困端点附近的阻挡铜和相关支路，供调用端选择局部修复范围。[残差实测](PLAN_GLOBAL.md#93-残差证据这是本轮最重要的产出)
 - **KiCad 5 早期格式板文件的铺铜与写出语法**：若输入的 KiCad 5 `.kicad_pcb` 文件中铺铜区未保存已计算的 `filled_polygon`，布线器会发出告警并忽略该未填充铺铜（建议在布线前先用 `kicad-cli` 或 KiCad GUI 执行一次铺铜重填）。此外，重写器对**新增**的走线与过孔统一输出 KiCad 10 S-expression 语法（未触动的原板内容保留原语法），建议使用 KiCad 10 打开输出板。
-- **GPU 后端对特定高级约束自动回退 CPU**：当启用 `--net-layers`、`--permissive-via`、`--region` / `--direction` 或自身焊盘过孔豁免时，为保证语义完全一致，相关网络的代价场会自动交由 CPU 计算。
+- **GPU 可用范围**：逐网层限制、非单位层代价、区域或方向掩码、放宽过孔策略等条件会让相关场交给 CPU。GPU 模块按当前栅格和窗口计算完整距离场，支持自身铜皮的过孔许可检查。[GPU 模式与验证矩阵](CLI.md#gpu-field)
 - **AVX-512 指令集选项尚未经过全面基准验证**：`-Cpu avx512` 仅启用编译器自动矢量化，尚未在各类 AVX-512 处理器上完成性能与回归基准核验，日常使用建议保持默认的 `avx2` 或兼容性最广的 `baseline`。
 
 ---
